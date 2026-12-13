@@ -1,3 +1,8 @@
+
+import { findOrganization as __dr9b_findOrganization } from "@/lib/repositories/organization-repository";
+import { findFirstVendor as __dr9b_findFirstVendor } from "@/lib/repositories/vendor-repository";
+import { persistApiAssessmentCount as __dr9b_persistApiAssessmentCount } from "@/lib/repositories/api-persistence-extension-repository";
+import { persistApiReviewAssignmentCount as __dr9b_persistApiReviewAssignmentCount } from "@/lib/repositories/api-persistence-extension-repository";
 import {
   NextRequest,
   NextResponse,
@@ -167,7 +172,7 @@ export async function POST(
     CONTROLLED_TEMPLATE_ID;
 
   const organization =
-    await prisma.organization.findUnique({
+    await __dr9b_findOrganization({
       where: {
         id: organizationId,
       },
@@ -176,7 +181,7 @@ export async function POST(
         name: true,
         planTier: true,
       },
-    });
+    }, prisma);
 
   if (!organization) {
     return json(404, {
@@ -195,7 +200,7 @@ export async function POST(
   }
 
   const vendor =
-    await prisma.vendor.findFirst({
+    await __dr9b_findFirstVendor({
       where: {
         id: vendorId,
         organizationId,
@@ -206,7 +211,7 @@ export async function POST(
         name: true,
         organizationId: true,
       },
-    });
+    }, prisma);
 
   if (!vendor) {
     return json(404, {
@@ -229,13 +234,13 @@ export async function POST(
   }
 
   const existingAssessmentCount =
-    await prisma.assessment.count({
+    await __dr9b_persistApiAssessmentCount({
       where: {
         organizationId,
         vendorId,
         templateId,
       },
-    });
+    }, prisma);
 
   if (existingAssessmentCount !== 0) {
     return json(409, {
@@ -246,7 +251,7 @@ export async function POST(
   }
 
   const activeAssignmentCount =
-    await prisma.reviewAssignment.count({
+    await __dr9b_persistApiReviewAssignmentCount({
       where: {
         organizationId,
         vendorId,
@@ -257,7 +262,7 @@ export async function POST(
           ] as any,
         },
       } as any,
-    });
+    }, prisma);
 
   if (activeAssignmentCount !== 0) {
     return json(409, {
@@ -279,8 +284,7 @@ export async function POST(
         recipientEmail,
       vendorContactNameOverride:
         recipientName,
-      allowFreeTruvernReviewForControlledOpsCanary:
-        true,
+      authorization: { kind: "CONTROLLED_OPS_CANARY" },
     });
 
   if (!result.ok) {

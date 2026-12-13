@@ -1,4 +1,6 @@
-﻿import { NextResponse } from "next/server";
+﻿
+import { findFirstVendor as __dr9b_findFirstVendor } from "@/lib/repositories/vendor-repository";
+import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireDbOrganization } from "@/lib/org-db";
 import { getEvidenceManifestForVendor } from "@/lib/evidence/queries";
@@ -32,7 +34,7 @@ export async function GET(_request: Request, context: Context) {
       );
     }
 
-    const vendor = await prisma.vendor.findFirst({
+    const vendor = await __dr9b_findFirstVendor({
       where: {
         id: vendorId,
         organizationId: org.id,
@@ -40,7 +42,7 @@ export async function GET(_request: Request, context: Context) {
       select: {
         id: true,
       },
-    });
+    }, prisma);
 
     if (!vendor) {
       return NextResponse.json(

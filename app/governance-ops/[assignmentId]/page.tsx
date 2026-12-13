@@ -184,7 +184,7 @@ export default async function ReviewEngagementPage({ params }: Props) {
 
   const governanceMemoryRows = await readVendorGovernanceMemory(vendorId);
 
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
+  const appUrl = (process.env.VERCEL_ENV === "preview" ? (() => { const origin = process.env.NEXT_PUBLIC_APP_URL; if (origin !== "https://truvern-preview-validation.vercel.app") { throw new Error("TRUVERN_PREVIEW_ORIGIN_REJECTED"); } return origin; })() : (process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000"));
   const latestVendorUrl = latestManagedAssessment?.id
     ? `${appUrl}/vendor-assessments/${latestManagedAssessment.id}`
     : null;

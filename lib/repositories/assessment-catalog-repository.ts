@@ -15,6 +15,9 @@ export type AssessmentCatalogTemplateRow = {
   isActive?: boolean | null;
   assessmentCount?: number | null;
   runCount?: number | null;
+  creatorUserId?: number | null;
+  organizationId?: number | null;
+  sourceClerkOrganizationId?: string | null;
 };
 
 export async function readSystemAssessmentCatalogTemplates(): Promise<
@@ -50,7 +53,7 @@ export async function readSystemAssessmentCatalogTemplates(): Promise<
 }
 
 export async function readCustomAssessmentCatalogTemplates(
-  organizationId: number,
+  creatorUserId: number,
 ): Promise<AssessmentCatalogTemplateRow[]> {
   return prisma.$queryRaw<AssessmentCatalogTemplateRow[]>`
     select
@@ -64,11 +67,16 @@ export async function readCustomAssessmentCatalogTemplates(
       null::text as "catalogKey",
       false as "isFeatured",
       t."isActive",
+      t."creatorUserId",
+      t."organizationId",
+      o."clerkOrgId" as "sourceClerkOrganizationId",
       coalesce(count(distinct s.id), 0)::int as "sectionCount",
       coalesce(count(distinct q.id), 0)::int as "questionCount",
       coalesce(count(distinct a.id), 0)::int as "assessmentCount",
       coalesce(count(distinct r.id), 0)::int as "runCount"
     from "AssessmentTemplate" t
+    inner join "Organization" o
+      on o.id = t."organizationId"
     left join "AssessmentSection" s
       on s."templateId" = t.id
     left join "AssessmentQuestion" q
@@ -78,8 +86,10 @@ export async function readCustomAssessmentCatalogTemplates(
     left join "AssessmentRun" r
       on r."templateId" = t.id
     where t.source = 'CUSTOM'::"TemplateSource"
-      and t."organizationId" = ${organizationId}
-    group by t.id
+      and t."isSystem" = false
+      and t."creatorUserId" = ${creatorUserId}
+      and o."clerkOrgId" is not null
+    group by t.id, o."clerkOrgId"
     order by
       t."updatedAt" desc,
       t.id desc

@@ -1,4 +1,6 @@
-﻿import { NextResponse } from "next/server";
+﻿
+import { findTruvernFrameworkAssessment as __dr9b_findTruvernFrameworkAssessment } from "@/lib/repositories/truvern-framework-assessment-repository";
+import { NextResponse } from "next/server";
 
 import { requireOpsAccess } from "@/lib/auth/truvern-governance";
 import { prisma } from "@/lib/prisma";
@@ -37,7 +39,7 @@ export async function GET(
   }
 
   const assessment =
-    await prisma.truvernFrameworkAssessment.findUnique({
+    await __dr9b_findTruvernFrameworkAssessment({
       where: {
         id: assessmentId,
       },
@@ -82,7 +84,7 @@ export async function GET(
           },
         },
       },
-    });
+    }, prisma);
 
   if (!assessment) {
     return NextResponse.json(

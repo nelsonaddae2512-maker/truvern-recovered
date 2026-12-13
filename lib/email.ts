@@ -150,6 +150,10 @@ export async function sendEmail({
   replyTo,
   headers,
 }: SendEmailArgs) {
+  if (process.env.VERCEL_ENV === "preview") {
+    throw new Error("TRUVERN_PREVIEW_EMAIL_DISABLED");
+  }
+
   const apiKey =
     String(
       process.env.RESEND_API_KEY ||

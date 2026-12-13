@@ -228,7 +228,7 @@ export async function claimAiReviewWorkerTaskLease(
     //
     // The advisory lock is transaction-scoped and protects only the claim
     // decision. It is released before provider/model execution begins.
-    await tx.$queryRaw`
+    await tx.$executeRaw`
       select pg_advisory_xact_lock(
         hashtext('truvern-ai-review-global-single-flight')
       )
@@ -274,7 +274,7 @@ export async function claimAiReviewWorkerTaskLease(
           jsonb_build_object(
             'aiReviewLease',
             jsonb_build_object(
-              'token', ${normalizedToken},
+              'token', ${normalizedToken}::text,
               'claimedAt', now(),
               'expiresAt',
                 now() + (${leaseSeconds} * interval '1 second')
@@ -314,7 +314,7 @@ export async function claimAiReviewWorkerTaskLease(
       from "UsageEvent"
       where kind = ${AI_REMEDIATION_PROVIDER_BUDGET_EVENT_KIND}
         and "createdAt" >=
-          now() -
+          (now() AT TIME ZONE 'UTC') -
           (${AI_REMEDIATION_PROVIDER_BUDGET_WINDOW_HOURS} * interval '1 hour')
     `;
 
@@ -349,21 +349,21 @@ export async function claimAiReviewWorkerTaskLease(
         ${AI_REMEDIATION_PROVIDER_BUDGET_EVENT_KIND},
         jsonb_build_object(
           'taskId',
-          ${claimed.id},
+          ${claimed.id}::integer,
           'packageId',
-          ${claimed.packageId},
+          ${claimed.packageId}::integer,
           'organizationId',
-          ${claimed.organizationId},
+          ${claimed.organizationId}::integer,
           'vendorId',
-          ${claimed.vendorId},
+          ${claimed.vendorId}::integer,
           'windowHours',
-          ${AI_REMEDIATION_PROVIDER_BUDGET_WINDOW_HOURS},
+          ${AI_REMEDIATION_PROVIDER_BUDGET_WINDOW_HOURS}::integer,
           'maxAttempts',
-          ${AI_REMEDIATION_PROVIDER_BUDGET_MAX_ATTEMPTS},
+          ${AI_REMEDIATION_PROVIDER_BUDGET_MAX_ATTEMPTS}::integer,
           'reservationState',
           'RESERVED_BEFORE_PROVIDER_EXECUTION'
         ),
-        now()
+        (now() AT TIME ZONE 'UTC')
       )
     `;
 
@@ -476,9 +476,9 @@ export async function finalizeOwnedAiReviewWorkerTask(
         'AI pre-review completed',
         jsonb_build_object(
           'taskId',
-          ${task.id},
+          ${task.id}::integer,
           'packageId',
-          ${task.packageId},
+          ${task.packageId}::integer,
           'result',
           ${canonicalResultJson}::jsonb
         ),
@@ -537,7 +537,7 @@ export async function quarantineExpiredAiReviewWorkerLease(
               'quarantinedAt',
               now(),
               'quarantinedBy',
-              ${normalizedActorUserId},
+              ${normalizedActorUserId}::text,
               'reason',
               'EXPIRED_AI_WORKER_LEASE'
             )
@@ -550,8 +550,15 @@ export async function quarantineExpiredAiReviewWorkerLease(
         and coalesce(payload #>> '{aiReviewLease,token}', '') <> ''
         and case
           when coalesce(payload #>> '{aiReviewLease,expiresAt}', '')
-            ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$'
-          then (payload #>> '{aiReviewLease,expiresAt}')::timestamptz <= now()
+            ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,6})?(Z|[+-](0[0-9]|1[0-4]):[0-5][0-9])$'
+          then case
+            when pg_input_is_valid(
+              payload #>> '{aiReviewLease,expiresAt}',
+              'timestamp with time zone'
+            )
+            then (payload #>> '{aiReviewLease,expiresAt}')::timestamptz <= now()
+            else false
+          end
           else false
         end
         and coalesce(payload #>> '{aiReviewRecovery,state}', '') = ''
@@ -597,9 +604,9 @@ export async function quarantineExpiredAiReviewWorkerLease(
         'Expired AI pre-review lease quarantined for manual recovery.',
         jsonb_build_object(
           'taskId',
-          ${task.id},
+          ${task.id}::integer,
           'packageId',
-          ${task.packageId},
+          ${task.packageId}::integer,
           'state',
           'UNCERTAIN_EXTERNAL_SIDE_EFFECT',
           'reason',
@@ -683,9 +690,9 @@ export async function resolveQuarantinedAiReviewWorkerTaskWithoutAiResult(
                 'resolvedAt',
                 now(),
                 'resolvedBy',
-                ${normalizedActorUserId},
+                ${normalizedActorUserId}::text,
                 'resolutionReason',
-                ${normalizedResolutionReason}
+                ${normalizedResolutionReason}::text
               ),
             true
           ),
@@ -747,9 +754,9 @@ export async function resolveQuarantinedAiReviewWorkerTaskWithoutAiResult(
         'Uncertain AI pre-review recovery resolved without asserting an AI result.',
         jsonb_build_object(
           'taskId',
-          ${task.id},
+          ${task.id}::integer,
           'packageId',
-          ${task.packageId},
+          ${task.packageId}::integer,
           'state',
           'RESOLVED_WITHOUT_AI_RESULT',
           'resolution',
@@ -757,7 +764,7 @@ export async function resolveQuarantinedAiReviewWorkerTaskWithoutAiResult(
           'result',
           'AI_PRE_REVIEW_RECOVERY_RESOLVED_WITHOUT_AI_RESULT',
           'resolutionReason',
-          ${normalizedResolutionReason}
+          ${normalizedResolutionReason}::text
         ),
         now()
       )

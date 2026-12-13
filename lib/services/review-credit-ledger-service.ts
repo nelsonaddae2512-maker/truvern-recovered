@@ -1,11 +1,17 @@
-﻿import {
+import {
+  acquireOrganizationReviewCreditLock,
   getAvailableReviewCredits,
   getReviewCreditBalance,
   insertReviewCreditReservation,
   insertReviewCreditReversal,
-  reviewCreditEventExists,
+  readCompleteReviewCreditHistory,
+  readScopedReviewCreditEvent,
   type ReviewCreditTransaction,
 } from "@/lib/repositories/review-credit-ledger-repository";
+
+import {
+  resolveReviewCreditReservationCycle,
+} from "@/lib/services/review-credit-reservation-cycle";
 
 export type {
   ReviewCreditBalance,
@@ -69,36 +75,63 @@ export type ReviewCreditReversalResult = {
   reused: boolean;
 };
 
-function positiveInteger(
+function requireReviewCreditCost(
   value: unknown,
-  fallback = 1,
 ): number {
-  const numberValue = Number(value);
-
-  if (
-    !Number.isFinite(numberValue) ||
-    numberValue <= 0
-  ) {
-    return fallback;
+  if (value !== undefined && value !== 1) {
+    throw new Error("INVALID_REVIEW_CREDIT_COST");
   }
 
-  return Math.floor(numberValue);
+  return 1;
 }
 
-export async function reserveReviewCredits(
-  tx: ReviewCreditTransaction,
-  input: ReviewCreditReservationInput,
-): Promise<ReviewCreditReservationResult> {
-  const cost = positiveInteger(input.cost);
-  const eventKey =
-    input.eventKey ??
-    `review:${input.assignmentId}:reservation`;
+function assertReviewCreditBalance(
+  balance: {
+    reservedCredits: number;
+    consumedCredits: number;
+  },
+): void {
+  if (
+    !Number.isSafeInteger(balance.reservedCredits) ||
+    !Number.isSafeInteger(balance.consumedCredits) ||
+    balance.reservedCredits < 0 ||
+    balance.consumedCredits < 0 ||
+    balance.reservedCredits > 1 ||
+    balance.consumedCredits > 1 ||
+    balance.reservedCredits + balance.consumedCredits > 1
+  ) {
+    throw new Error("INCONSISTENT_REVIEW_CREDIT_BALANCE");
+  }
+}
 
-  const availableCredits =
-    await getAvailableReviewCredits(
-      tx,
-      input.organizationId,
-    );
+/*
+ * Internal transactional accounting boundary.
+ *
+ * Workflow authorization and assignment identity must
+ * already be established by the calling transaction.
+ *
+ * The caller must acquire the organization lock before
+ * any workflow lock. Reacquisition here is transaction
+ * scoped and does not replace caller lock ordering.
+ */
+export async function resolveLockedReviewCreditState(
+  tx: ReviewCreditTransaction,
+  input: ReviewCreditContext,
+) {
+  await acquireOrganizationReviewCreditLock(
+    tx,
+    input.organizationId,
+  );
+
+  const history = await readCompleteReviewCreditHistory(
+    tx,
+    input.assignmentId,
+  );
+
+  const resolution = resolveReviewCreditReservationCycle(
+    input,
+    history,
+  );
 
   const balance = await getReviewCreditBalance(
     tx,
@@ -108,20 +141,94 @@ export async function reserveReviewCredits(
     },
   );
 
-  /*
-   * A positive existing reservation represents an
-   * idempotent retry and must not consume another
-   * available credit.
-   */
-  if (balance.reservedCredits > 0) {
+  assertReviewCreditBalance(balance);
+
+  const expectedReserved =
+    resolution.state === "RESERVED" ? 1 : 0;
+
+  const expectedConsumed =
+    resolution.state === "CONSUMED" ? 1 : 0;
+
+  if (
+    balance.reservedCredits !== expectedReserved ||
+    balance.consumedCredits !== expectedConsumed
+  ) {
+    throw new Error("REVIEW_CREDIT_HISTORY_BALANCE_CONFLICT");
+  }
+
+  return {
+    history,
+    resolution,
+    balance,
+  };
+}
+
+export async function reserveReviewCredits(
+  tx: ReviewCreditTransaction,
+  input: ReviewCreditReservationInput,
+): Promise<ReviewCreditReservationResult> {
+  const cost = requireReviewCreditCost(input.cost);
+
+  const { resolution, balance } =
+    await resolveLockedReviewCreditState(
+      tx,
+      input,
+    );
+
+  const eventKey = resolution.keys.reservation;
+
+  if (
+    input.eventKey !== undefined &&
+    input.eventKey !== eventKey
+  ) {
+    throw new Error("REVIEW_CREDIT_RESERVATION_KEY_CONFLICT");
+  }
+
+  if (resolution.state === "CONSUMED") {
+    throw new Error("REVIEW_CREDIT_ALREADY_CONSUMED");
+  }
+
+  const existing = await readScopedReviewCreditEvent(
+    tx,
+    {
+      organizationId: input.organizationId,
+      assignmentId: input.assignmentId,
+      reviewRequestId: input.reviewRequestId,
+      vendorId: input.vendorId,
+      eventKey,
+      entryType: "RESERVATION",
+    },
+  );
+
+  const availableCredits =
+    await getAvailableReviewCredits(
+      tx,
+      input.organizationId,
+    );
+
+  if (
+    !Number.isSafeInteger(availableCredits) ||
+    availableCredits < 0
+  ) {
+    throw new Error("INCONSISTENT_AVAILABLE_REVIEW_CREDITS");
+  }
+
+  if (resolution.state === "RESERVED") {
+    if (!existing.found) {
+      throw new Error("REVIEW_CREDIT_RESERVATION_EVENT_MISSING");
+    }
+
     return {
       ok: true,
       eventKey,
-      reservedCredits:
-        balance.reservedCredits,
+      reservedCredits: balance.reservedCredits,
       reused: true,
       availableCredits,
     };
+  }
+
+  if (existing.found) {
+    throw new Error("REVIEW_CREDIT_RESERVATION_EVENT_CONFLICT");
   }
 
   if (availableCredits < cost) {
@@ -140,6 +247,7 @@ export async function reserveReviewCredits(
     } for expert review.`;
 
   const reservationMetadata = JSON.stringify({
+    ...input.metadata,
     source:
       input.source ??
       "review_assignment_route_to_truvern",
@@ -149,7 +257,6 @@ export async function reserveReviewCredits(
     reviewRequestId:
       input.reviewRequestId,
     creditCost: cost,
-    ...input.metadata,
   });
 
   await insertReviewCreditReservation(tx, {
@@ -176,53 +283,170 @@ export async function reverseReviewCredits(
   tx: ReviewCreditTransaction,
   input: ReviewCreditReversalInput,
 ): Promise<ReviewCreditReversalResult> {
-  const eventKey =
-    input.eventKey ??
-    `review:${input.assignmentId}:reservation_reversal`;
-
-  const alreadyReversed =
-    await reviewCreditEventExists(
+  const { history, resolution, balance } =
+    await resolveLockedReviewCreditState(
       tx,
-      eventKey,
+      input,
     );
 
-  const balance = await getReviewCreditBalance(
-    tx,
-    {
-      organizationId: input.organizationId,
-      assignmentId: input.assignmentId,
-    },
-  );
+  /*
+   * An explicit historical reversal key may represent
+   * a retry after a newer reservation was established.
+   * Validate that event, but never reverse the new cycle.
+   */
+  if (input.eventKey !== undefined) {
+    const previous = history.find(
+      (row) =>
+        row.eventKey === input.eventKey &&
+        row.entryType === "REVERSAL",
+    );
 
-  if (alreadyReversed) {
+    if (previous) {
+      const existing = await readScopedReviewCreditEvent(
+        tx,
+        {
+          organizationId: input.organizationId,
+          assignmentId: input.assignmentId,
+          reviewRequestId: input.reviewRequestId,
+          vendorId: input.vendorId,
+          eventKey: input.eventKey,
+          entryType: "REVERSAL",
+        },
+      );
+
+      if (!existing.found || existing.entryId !== previous.id) {
+        throw new Error("REVIEW_CREDIT_REVERSAL_EVENT_CONFLICT");
+      }
+
+      return {
+        eventKey: input.eventKey,
+        reversedCredits: 0,
+        reservedCredits: balance.reservedCredits,
+        consumedCredits: balance.consumedCredits,
+        reused: true,
+      };
+    }
+
+    if (input.eventKey !== resolution.keys.reversal) {
+      throw new Error("REVIEW_CREDIT_REVERSAL_KEY_CONFLICT");
+    }
+  }
+
+  /*
+   * Consumed credits are terminal.
+   * No automatic refund is permitted.
+   */
+  if (resolution.state === "CONSUMED") {
     return {
-      eventKey,
+      eventKey: resolution.keys.reversal,
       reversedCredits: 0,
-      reservedCredits:
-        balance.reservedCredits,
-      consumedCredits:
-        balance.consumedCredits,
-      reused: true,
+      reservedCredits: balance.reservedCredits,
+      consumedCredits: balance.consumedCredits,
+      reused: false,
+    };
+  }
+
+  if (resolution.state === "UNRESERVED") {
+    const previous = [...history]
+      .reverse()
+      .find((row) => row.entryType === "REVERSAL");
+
+    if (previous) {
+      if (
+        typeof previous.eventKey !== "string" ||
+        previous.eventKey.length === 0
+      ) {
+        throw new Error("REVIEW_CREDIT_REVERSAL_EVENT_CONFLICT");
+      }
+
+      if (
+        input.eventKey !== undefined &&
+        input.eventKey !== previous.eventKey
+      ) {
+        throw new Error("REVIEW_CREDIT_REVERSAL_KEY_CONFLICT");
+      }
+
+      const existing = await readScopedReviewCreditEvent(
+        tx,
+        {
+          organizationId: input.organizationId,
+          assignmentId: input.assignmentId,
+          reviewRequestId: input.reviewRequestId,
+          vendorId: input.vendorId,
+          eventKey: previous.eventKey,
+          entryType: "REVERSAL",
+        },
+      );
+
+      if (!existing.found || existing.entryId !== previous.id) {
+        throw new Error("REVIEW_CREDIT_REVERSAL_EVENT_CONFLICT");
+      }
+
+      return {
+        eventKey: previous.eventKey,
+        reversedCredits: 0,
+        reservedCredits: balance.reservedCredits,
+        consumedCredits: balance.consumedCredits,
+        reused: true,
+      };
+    }
+
+    return {
+      eventKey: resolution.keys.reversal,
+      reversedCredits: 0,
+      reservedCredits: balance.reservedCredits,
+      consumedCredits: balance.consumedCredits,
+      reused: false,
     };
   }
 
   /*
-   * Consumed credits are final. Only an outstanding
-   * positive reservation can be reversed.
+   * A reversal without a cycle identity is permitted
+   * only for the first reservation cycle.
+   *
+   * Later cycles require an explicit active-cycle key.
+   * This prevents a stale retry from refunding a newer
+   * reservation.
    */
   if (
-    balance.reservedCredits <= 0 ||
-    balance.consumedCredits > 0
+    resolution.cycle > 1 &&
+    input.eventKey === undefined
   ) {
-    return {
+    throw new Error("REVIEW_CREDIT_REVERSAL_CYCLE_REQUIRED");
+  }
+
+  const eventKey = resolution.keys.reversal;
+
+  const reservation = await readScopedReviewCreditEvent(
+    tx,
+    {
+      organizationId: input.organizationId,
+      assignmentId: input.assignmentId,
+      reviewRequestId: input.reviewRequestId,
+      vendorId: input.vendorId,
+      eventKey: resolution.keys.reservation,
+      entryType: "RESERVATION",
+    },
+  );
+
+  if (!reservation.found) {
+    throw new Error("REVIEW_CREDIT_RESERVATION_EVENT_MISSING");
+  }
+
+  const existingReversal = await readScopedReviewCreditEvent(
+    tx,
+    {
+      organizationId: input.organizationId,
+      assignmentId: input.assignmentId,
+      reviewRequestId: input.reviewRequestId,
+      vendorId: input.vendorId,
       eventKey,
-      reversedCredits: 0,
-      reservedCredits:
-        balance.reservedCredits,
-      consumedCredits:
-        balance.consumedCredits,
-      reused: false,
-    };
+      entryType: "REVERSAL",
+    },
+  );
+
+  if (existingReversal.found) {
+    throw new Error("REVIEW_CREDIT_REVERSAL_EVENT_CONFLICT");
   }
 
   const reversedCredits =
@@ -235,6 +459,7 @@ export async function reverseReviewCredits(
     }.`;
 
   const reversalMetadata = JSON.stringify({
+    ...input.metadata,
     source: input.source,
     reason: input.reason ?? null,
     actorUserId: input.actorUserId,
@@ -245,7 +470,6 @@ export async function reverseReviewCredits(
     reviewRequestId:
       input.reviewRequestId,
     reversedCredits,
-    ...input.metadata,
   });
 
   await insertReviewCreditReversal(tx, {
@@ -259,13 +483,38 @@ export async function reverseReviewCredits(
     metadataJson: reversalMetadata,
   });
 
+  const postReversalState =
+    await resolveLockedReviewCreditState(tx, input);
+
+  const persistedReversal =
+    await readScopedReviewCreditEvent(tx, {
+      organizationId: input.organizationId,
+      assignmentId: input.assignmentId,
+      reviewRequestId: input.reviewRequestId,
+      vendorId: input.vendorId,
+      eventKey,
+      entryType: "REVERSAL",
+    });
+
+  if (
+    !persistedReversal.found ||
+    postReversalState.resolution.state !== "UNRESERVED" ||
+    postReversalState.balance.reservedCredits !== 0 ||
+    postReversalState.balance.consumedCredits !== 0 ||
+    reversedCredits !== 1
+  ) {
+    throw new Error(
+      "REVIEW_CREDIT_REVERSAL_POST_STATE_CONFLICT",
+    );
+  }
+
   return {
     eventKey,
     reversedCredits,
     reservedCredits:
-      balance.reservedCredits,
+      postReversalState.balance.reservedCredits,
     consumedCredits:
-      balance.consumedCredits,
+      postReversalState.balance.consumedCredits,
     reused: false,
   };
 }

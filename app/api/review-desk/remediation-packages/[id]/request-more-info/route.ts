@@ -1,4 +1,6 @@
-﻿import { NextResponse } from "next/server";
+﻿
+import { persistApiRemediationPackageFindUnique as __dr9b_persistApiRemediationPackageFindUnique } from "@/lib/repositories/api-persistence-extension-repository";
+import { NextResponse } from "next/server";
 import prisma from "@/lib/prisma";
 import {
   requireGovernanceCapability,
@@ -31,7 +33,7 @@ export async function POST(request: Request, props: Props) {
     }
 
     const pkg =
-      await prisma.remediationPackage.findUnique({
+      await __dr9b_persistApiRemediationPackageFindUnique({
         where: {
           id: packageId,
         },
@@ -39,7 +41,7 @@ export async function POST(request: Request, props: Props) {
           id: true,
           organizationId: true,
         },
-      });
+      }, prisma);
 
     if (!pkg) {
       return NextResponse.json(

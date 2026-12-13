@@ -17,6 +17,9 @@ export type RemediationReviewCommercialEligibility = {
 };
 
 export function isRemediationReviewWorkerExecutionEnabled(): boolean {
+  if (process.env.VERCEL_ENV === "preview") {
+    return false;
+  }
   return (
     String(
       process.env.TRUVERN_AI_REMEDIATION_WORKER_EXECUTION_ENABLED ?? "",
@@ -24,6 +27,9 @@ export function isRemediationReviewWorkerExecutionEnabled(): boolean {
   );
 }
 export function isRemediationReviewRuntimeEnabled(): boolean {
+  if (process.env.VERCEL_ENV === "preview") {
+    return false;
+  }
   return (
     String(
       process.env.TRUVERN_AI_REMEDIATION_REVIEW_ENABLED ?? "",
@@ -45,6 +51,9 @@ export function getConfiguredRemediationReviewModel():
 export function getConfiguredRemediationReviewApiKey():
   | string
   | undefined {
+  if (process.env.VERCEL_ENV === "preview") {
+    return undefined;
+  }
   const value =
     String(
       process.env.OPENAI_API_KEY ?? "",

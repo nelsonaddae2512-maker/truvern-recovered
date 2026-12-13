@@ -2,6 +2,8 @@ import Link from "next/link";
 import { auth } from "@clerk/nextjs/server";
 import { requireDbOrganization } from "@/lib/org-db";
 import CreditCheckoutButton from "./credit-checkout-button";
+import AutoPurchaseSettings from "./auto-purchase-settings.client";
+import { autoPurchaseEnabled } from "@/lib/services/auto-purchase-application";
 import {
   readBillingCreditBalance,
   readBillingCreditLedgerActivity,
@@ -178,6 +180,7 @@ export default async function BillingCreditsPage({
     purchase?: string;
     pack?: string;
     returnTo?: string;
+    autoPurchaseSetup?: string;
   }>;
 }) {
   const params = await searchParams;
@@ -211,6 +214,9 @@ export default async function BillingCreditsPage({
 
   return (
     <main className="min-h-screen bg-slate-950 text-white">
+      {autoPurchaseEnabled() && organizationId && (
+        <AutoPurchaseSettings setupSessionId={params?.autoPurchaseSetup} />
+      )}
       <section className="relative overflow-hidden border-b border-white/10">
         <div className="absolute inset-0 bg-[radial-gradient(circle_at_top_left,rgba(20,184,166,0.22),transparent_35%),radial-gradient(circle_at_top_right,rgba(59,130,246,0.18),transparent_30%)]" />
 

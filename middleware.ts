@@ -80,7 +80,64 @@ const isApiNoRedirectRoute = createRouteMatcher([
   "/api/auth/(.*)",
 ]);
 
-export default clerkMiddleware(async (authFn, req) => {
+async function assertTruvernPreviewClerkIdentity(): Promise<void> {
+  if (process.env.VERCEL_ENV !== "preview") {
+    return;
+  }
+
+  const publishable = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
+  const secret = process.env.CLERK_SECRET_KEY;
+
+  if (
+    !publishable ||
+    !secret ||
+    !/^pk_test_[A-Za-z0-9_+/=-]+$/.test(publishable) ||
+    !/^sk_test_[A-Za-z0-9_+/=-]+$/.test(secret)
+  ) {
+    throw new Error("TRUVERN_PREVIEW_CLERK_IDENTITY_REJECTED");
+  }
+
+  let decoded: string;
+
+  try {
+    const encoded = publishable
+      .slice("pk_test_".length)
+      .replace(/-/g, "+")
+      .replace(/_/g, "/");
+
+    decoded = atob(encoded);
+  } catch {
+    throw new Error("TRUVERN_PREVIEW_CLERK_IDENTITY_REJECTED");
+  }
+
+  if (decoded !== "kind-manatee-1024.clerk.accounts.dev$") {
+    throw new Error("TRUVERN_PREVIEW_CLERK_IDENTITY_REJECTED");
+  }
+
+  const secretBytes = new TextEncoder().encode(secret);
+
+  let fingerprint: string;
+
+  try {
+    const digest = await crypto.subtle.digest(
+      "SHA-256",
+      secretBytes
+    );
+
+    fingerprint = Array.from(new Uint8Array(digest))
+      .map((value) => value.toString(16).padStart(2, "0"))
+      .join("");
+  } finally {
+    secretBytes.fill(0);
+  }
+
+  if (fingerprint !== "2c1cbe07cf4131c1c9701f87b7f824486c68339ecf6b4b1403cffb552f0e1bf4") {
+    throw new Error("TRUVERN_PREVIEW_CLERK_IDENTITY_REJECTED");
+  }
+}
+
+
+const truvernClerkMiddleware = clerkMiddleware(async (authFn, req) => {
   const res = NextResponse.next();
 
   // CRITICAL: always call authFn() so Clerk can hydrate request auth
@@ -121,6 +178,27 @@ export default clerkMiddleware(async (authFn, req) => {
 
   return res;
 });
+
+export default async function truvernMiddleware(
+  ...args: Parameters<typeof truvernClerkMiddleware>
+) {
+  if (process.env.VERCEL_ENV === "preview") {
+    try {
+      await assertTruvernPreviewClerkIdentity();
+    } catch {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: "TRUVERN_PREVIEW_CLERK_IDENTITY_REJECTED",
+        },
+        { status: 503 }
+      );
+    }
+  }
+
+  return truvernClerkMiddleware(...args);
+}
+
 
 export const config = {
   matcher: [

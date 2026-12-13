@@ -1,20 +1,41 @@
 import { PrismaClient } from "@prisma/client";
+import { assertExactIsolatedUrl } from "./environment";
 import type {
   IntegrationDatabaseIdentity,
 } from "./environment";
 
-declare global {
-  // eslint-disable-next-line no-var
-  var __truvernIntegrationPrisma:
-    | PrismaClient
-    | undefined;
-}
+let integrationPrismaClient: PrismaClient | undefined;
 
 export type ConnectedDatabaseIdentity = {
   database: string;
   schema: string;
   currentUser: string;
+  serverAddress: string;
+  serverPort: number;
+  clientAddress: string;
 };
+
+let verifiedIntegrationClient: PrismaClient | undefined;
+
+export function assertVerifiedIntegrationClient(): void {
+  if (
+    !verifiedIntegrationClient ||
+    integrationPrismaClient !== verifiedIntegrationClient
+  ) {
+    throw new Error(
+      "Integration database access refused: session not verified.",
+    );
+  }
+
+  assertExactIsolatedUrl(
+    String(process.env.DATABASE_URL || ""),
+    "DATABASE_URL",
+  );
+  assertExactIsolatedUrl(
+    String(process.env.DIRECT_URL || ""),
+    "DIRECT_URL",
+  );
+}
 
 function createIntegrationPrismaClient(): PrismaClient {
   if (
@@ -29,11 +50,14 @@ function createIntegrationPrismaClient(): PrismaClient {
     );
   }
 
-  if (!process.env.DATABASE_URL) {
-    throw new Error(
-      "DATABASE_URL is missing after integration environment configuration.",
-    );
-  }
+  assertExactIsolatedUrl(
+    String(process.env.DATABASE_URL || ""),
+    "DATABASE_URL",
+  );
+  assertExactIsolatedUrl(
+    String(process.env.DIRECT_URL || ""),
+    "DIRECT_URL",
+  );
 
   return new PrismaClient({
     log:
@@ -43,114 +67,135 @@ function createIntegrationPrismaClient(): PrismaClient {
   });
 }
 
-export function getIntegrationPrisma():
-  PrismaClient {
-  if (!globalThis.__truvernIntegrationPrisma) {
-    globalThis.__truvernIntegrationPrisma =
+function getUnverifiedIntegrationPrisma(): PrismaClient {
+  if (!integrationPrismaClient) {
+    integrationPrismaClient =
       createIntegrationPrismaClient();
   }
 
-  return globalThis.__truvernIntegrationPrisma;
+  return integrationPrismaClient;
 }
 
+export function getIntegrationPrisma(): PrismaClient {
+  assertVerifiedIntegrationClient();
+  return verifiedIntegrationClient!;
+}
 export async function readConnectedDatabaseIdentity():
   Promise<ConnectedDatabaseIdentity> {
-  const prisma = getIntegrationPrisma();
+  const prisma = getUnverifiedIntegrationPrisma();
 
   const rows = await prisma.$queryRaw<
-    Array<{
-      database: string;
-      schema: string;
-      currentUser: string;
-    }>
+    ConnectedDatabaseIdentity[]
   >`
-    select
-      current_database()::text as "database",
-      current_schema()::text as "schema",
-      current_user::text as "currentUser"
+    SELECT
+      current_database()::text AS "database",
+      current_schema()::text AS "schema",
+      current_user::text AS "currentUser",
+      inet_server_addr()::text AS "serverAddress",
+      inet_server_port()::integer AS "serverPort",
+      inet_client_addr()::text AS "clientAddress"
   `;
 
   const identity = rows[0];
 
   if (
+    rows.length !== 1 ||
     !identity?.database ||
     !identity?.schema ||
-    !identity?.currentUser
+    !identity?.currentUser ||
+    !identity?.serverAddress ||
+    !identity?.clientAddress ||
+    identity.serverPort == null
   ) {
     throw new Error(
-      "Unable to resolve the active integration database identity.",
+      "Unable to resolve active integration database identity.",
     );
   }
 
   return identity;
 }
-
 export async function verifyIntegrationConnection(
   expected: IntegrationDatabaseIdentity,
 ): Promise<ConnectedDatabaseIdentity> {
   const connected =
     await readConnectedDatabaseIdentity();
 
-  const expectedDatabase =
-    expected.database.trim().toLowerCase();
-
-  const expectedSchema =
-    expected.schema.trim().toLowerCase();
-
-  const actualDatabase =
-    connected.database.trim().toLowerCase();
-
-  const actualSchema =
-    connected.schema.trim().toLowerCase();
-
   if (
-    actualDatabase !== expectedDatabase ||
-    actualSchema !== expectedSchema
+    expected.host !== "127.0.0.1" ||
+    expected.port !== "55439" ||
+    expected.database !== "truvern_isolated_test" ||
+    expected.schema !== "public" ||
+    connected.database !== "truvern_isolated_test" ||
+    connected.schema !== "public" ||
+    connected.currentUser !== "truvern_isolated_runner" ||
+    connected.serverAddress !== "127.0.0.1" ||
+    connected.serverPort !== 55439
   ) {
     throw new Error(
-      [
-        "Integration database identity mismatch.",
-        `Expected ${expectedDatabase}/${expectedSchema},`,
-        `received ${actualDatabase}/${actualSchema}.`,
-        "Execution refused.",
-      ].join(" "),
+      "Integration PostgreSQL identity mismatch. Execution refused.",
     );
   }
 
   return connected;
 }
-
 export async function connectIntegrationDatabase(
   expected: IntegrationDatabaseIdentity,
 ): Promise<ConnectedDatabaseIdentity> {
-  const prisma = getIntegrationPrisma();
+  if (integrationPrismaClient) {
+    throw new Error(
+      "Integration database connection refused: existing client must be disconnected first.",
+    );
+  }
 
-  await prisma.$connect();
+  verifiedIntegrationClient = undefined;
+
+  assertExactIsolatedUrl(
+    String(process.env.DATABASE_URL || ""),
+    "DATABASE_URL",
+  );
+  assertExactIsolatedUrl(
+    String(process.env.DIRECT_URL || ""),
+    "DIRECT_URL",
+  );
+
+  const prisma = getUnverifiedIntegrationPrisma();
 
   try {
-    return await verifyIntegrationConnection(
-      expected,
-    );
+    await prisma.$connect();
+
+    const connected =
+      await verifyIntegrationConnection(expected);
+
+    verifiedIntegrationClient = prisma;
+    return connected;
   } catch (error) {
-    await prisma.$disconnect();
-    globalThis.__truvernIntegrationPrisma =
-      undefined;
+    verifiedIntegrationClient = undefined;
+
+    try {
+      await prisma.$disconnect();
+    } catch (cleanupError) {
+      throw new AggregateError(
+        [error, cleanupError],
+        "Integration connection failed and cleanup also failed.",
+      );
+    } finally {
+      integrationPrismaClient = undefined;
+    }
 
     throw error;
   }
 }
-
 export async function disconnectIntegrationDatabase():
   Promise<void> {
   const prisma =
-    globalThis.__truvernIntegrationPrisma;
+    integrationPrismaClient;
+
+  verifiedIntegrationClient = undefined;
+  integrationPrismaClient = undefined;
 
   if (!prisma) {
     return;
   }
 
   await prisma.$disconnect();
-
-  globalThis.__truvernIntegrationPrisma =
-    undefined;
 }

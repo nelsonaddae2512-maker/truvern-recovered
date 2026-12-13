@@ -1,5 +1,5 @@
 import { redirect } from "next/navigation";
-import { requireDbOrganization } from "@/lib/org-db";
+import { getStrictCustomerOrganizationActor } from "@/lib/auth/strict-customer-organization-actor";
 import {
   readCustomAssessmentCatalogTemplates,
   readSystemAssessmentCatalogTemplates,
@@ -24,6 +24,9 @@ type TemplateRow = {
   isActive?: boolean | null;
   assessmentCount?: number | null;
   runCount?: number | null;
+  creatorUserId?: number | null;
+  organizationId?: number | null;
+  sourceClerkOrganizationId?: string | null;
 };
 
 function accessTone(access?: string | null) {
@@ -45,19 +48,34 @@ function accessLabel(access?: string | null) {
 }
 
 export default async function AssessmentCatalogPage() {
-  const org = await requireDbOrganization();
+  const actor = await getStrictCustomerOrganizationActor();
 
-  if ("_needsOrgSelection" in org) {
+  if (!actor) {
     redirect("/dashboard");
   }
-
-  const organizationId = org.id;
 
   const systemTemplates: TemplateRow[] =
     await readSystemAssessmentCatalogTemplates();
 
+  const creatorTemplates: TemplateRow[] =
+    await readCustomAssessmentCatalogTemplates(actor.dbUserId);
+
+  // Creator ownership is independent of who founded
+  // the source organization.
   const customTemplates: TemplateRow[] =
-    await readCustomAssessmentCatalogTemplates(organizationId);
+    creatorTemplates.filter(
+      (template) =>
+        template.creatorUserId === actor.dbUserId &&
+        Number.isSafeInteger(template.organizationId) &&
+        Number(template.organizationId) > 0 &&
+        typeof template.sourceClerkOrganizationId === "string" &&
+        template.sourceClerkOrganizationId.trim().length > 0,
+    );
+
+  const canEditTemplates =
+    actor.role === "OWNER" ||
+    actor.role === "ADMIN" ||
+    actor.role === "ANALYST";
 
   return (
     <main className="mx-auto max-w-7xl px-6 py-12 text-white">
@@ -306,12 +324,15 @@ export default async function AssessmentCatalogPage() {
                   </div>
 
                   <div className="mt-6 flex flex-wrap items-center gap-3 border-t border-white/10 pt-5">
-                    <a
-                      href={`/assessments/templates/${template.id}/builder`}
-                      className="inline-flex items-center justify-center rounded-2xl bg-cyan-300 px-5 py-3 text-sm font-bold text-slate-950 transition hover:bg-cyan-200"
-                    >
-                      Manage template
-                    </a>
+                    {canEditTemplates &&
+                    template.organizationId === actor.organizationId ? (
+                      <a
+                        href={`/assessments/templates/${template.id}/builder`}
+                        className="inline-flex items-center justify-center rounded-2xl bg-cyan-300 px-5 py-3 text-sm font-bold text-slate-950 transition hover:bg-cyan-200"
+                      >
+                        Manage template
+                      </a>
+                    ) : null}
 
                     <span className="text-xs leading-5 text-slate-400">
                       {unused

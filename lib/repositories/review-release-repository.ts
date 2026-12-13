@@ -4,10 +4,13 @@ import { maybePersistTransparencyCheckpoint } from "@/lib/governance/auto-checkp
 import { generateLedgerEntry } from "@/lib/governance/transparency-ledger";
 
 
-export async function readLatestGovernanceTransparencyEntryHash(): Promise<
+export type ReleaseRepositoryClient =
+  Prisma.TransactionClient | typeof prisma;
+
+export async function readLatestGovernanceTransparencyEntryHash(client: ReleaseRepositoryClient = prisma): Promise<
   string | null
 > {
-  const row = await prisma.governanceTransparencyLog.findFirst({
+  const row = await client.governanceTransparencyLog.findFirst({
     orderBy: [
       { timestamp: "desc" },
       { id: "desc" },
@@ -26,8 +29,9 @@ export async function readLatestGovernanceTransparencyEntryHash(): Promise<
 
 export async function persistGovernanceTransparencyLedgerEntry(
   entry: ReturnType<typeof generateLedgerEntry>,
+  client: ReleaseRepositoryClient = prisma,
 ): Promise<void> {
-  await prisma.governanceTransparencyLog.createMany({
+  await client.governanceTransparencyLog.createMany({
     data: [
       {
         entryId: entry.entryId,
@@ -44,7 +48,11 @@ export async function persistGovernanceTransparencyLedgerEntry(
     skipDuplicates: true,
   });
 
-  await maybePersistTransparencyCheckpoint();
+  // Transactional callers must run checkpoint maintenance
+  // explicitly after their successful commit.
+  if (client === prisma) {
+    await maybePersistTransparencyCheckpoint();
+  }
 }
 export type ReviewReleaseAssignment = {
   id: number;
@@ -88,8 +96,9 @@ export type ReviewReleaseEvidenceRequestRow = {
 
 export async function readReviewReleaseAssignment(
   assignmentId: number,
+  client: ReleaseRepositoryClient = prisma,
 ): Promise<ReviewReleaseAssignment | null> {
-  const assignment = await prisma.reviewAssignment.findUnique({
+  const assignment = await client.reviewAssignment.findUnique({
     where: {
       id: assignmentId,
     },
@@ -117,21 +126,24 @@ export async function readReviewReleaseAssignment(
 
 export async function readLatestReviewReleaseResponse(
   assignmentId: number,
+  client: ReleaseRepositoryClient = prisma,
 ): Promise<ReviewReleaseResponse | null> {
-  return prisma.reviewResponse.findFirst({
+  return client.reviewResponse.findFirst({
     where: {
       reviewAssignmentId: assignmentId,
     },
-    orderBy: {
-      updatedAt: "desc",
-    },
+    orderBy: [
+      { updatedAt: "desc" },
+      { id: "desc" },
+    ],
   }) as Promise<ReviewReleaseResponse | null>;
 }
 
 export async function readReviewReleaseEvidenceRequests(
   vendorId: number,
+  client: ReleaseRepositoryClient = prisma,
 ): Promise<ReviewReleaseEvidenceRequestRow[]> {
-  const rows = await prisma.evidenceRequest.findMany({
+  const rows = await client.evidenceRequest.findMany({
     where: {
       vendorId,
     },
@@ -160,8 +172,9 @@ export async function readReviewReleaseEvidenceRequests(
 export async function updateReviewResponseResponses(
   responseId: number,
   responses: unknown,
+  client: ReleaseRepositoryClient = prisma,
 ) {
-  await prisma.reviewResponse.update({
+  await client.reviewResponse.update({
     where: {
       id: responseId,
     },
@@ -191,8 +204,9 @@ export type PersistVendorGovernanceMemoryInput = {
 
 export async function persistVendorGovernanceMemory(
   input: PersistVendorGovernanceMemoryInput,
+  client: ReleaseRepositoryClient = prisma,
 ) {
-  return prisma.vendorGovernanceMemory.create({
+  return client.vendorGovernanceMemory.create({
     data: {
       vendorId: input.vendorId,
       reviewAssignmentId: input.reviewAssignmentId,
@@ -230,8 +244,9 @@ export type PersistGovernanceReleaseManifestInput = {
 
 export async function persistGovernanceReleaseManifest(
   input: PersistGovernanceReleaseManifestInput,
+  client: ReleaseRepositoryClient = prisma,
 ) {
-  return prisma.governanceReleaseManifest.create({
+  return client.governanceReleaseManifest.create({
     data: {
       organizationId: input.organizationId,
       vendorId: input.vendorId,

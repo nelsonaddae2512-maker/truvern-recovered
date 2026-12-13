@@ -1,3 +1,5 @@
+import type { Prisma as ReleasePrisma } from "@prisma/client";
+import releasePrisma from "@/lib/prisma";
 import {
   findVendor,
   updateVendor,
@@ -59,8 +61,7 @@ export async function scheduleVendorReassessment(
   input: {
     vendorId: number;
     completedAt: Date;
-  },
-): Promise<VendorReassessmentSchedule | null> {
+  }, client: ReleasePrisma.TransactionClient | typeof releasePrisma = releasePrisma,): Promise<VendorReassessmentSchedule | null> {
   const vendor =
     await findVendor({
       where: {
@@ -72,7 +73,7 @@ export async function scheduleVendorReassessment(
         criticality: true,
         category: true,
       },
-    });
+    }, client);
 
   if (!vendor) {
     return null;
@@ -115,7 +116,7 @@ export async function scheduleVendorReassessment(
       nextReviewDueAt,
       reviewCadenceDays,
     },
-  });
+  }, client);
 
   return {
     vendorId: vendor.id,

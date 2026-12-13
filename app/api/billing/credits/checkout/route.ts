@@ -1,6 +1,7 @@
-﻿import { NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
-import { headers } from "next/headers";
+import { getGovernanceActor, hasGovernanceCapability } from "@/lib/auth/truvern-governance";
+import { governanceAuthErrorResponse } from "@/lib/auth/governance-auth-errors";
 import Stripe from "stripe";
 
 import { stripe } from "@/lib/stripe";
@@ -53,10 +54,20 @@ function safeBaseUrl() {
 }
 
 function isPackKey(value: string): value is PackKey {
-  return value in CREDIT_PACKS;
+  return Object.hasOwn(CREDIT_PACKS, value);
 }
 
 export async function POST(req: Request) {
+  if (process.env.VERCEL_ENV === "preview") {
+    return NextResponse.json(
+      {
+        ok: false,
+        error: "TRUVERN_PREVIEW_CHECKOUT_DISABLED",
+      },
+      { status: 503 },
+    );
+  }
+
   const { userId } = await auth();
 
   if (!userId) {
@@ -81,6 +92,17 @@ export async function POST(req: Request) {
     );
   }
 
+  try {
+    const actor = await getGovernanceActor();
+    if (actor.userId !== userId || actor.organizationId !== org.id || !hasGovernanceCapability(actor, "billing.manage")) {
+      return NextResponse.json({ ok: false, error: "Billing authority required." }, { status: 403 });
+    }
+  } catch (error) {
+    const authorizationFailure = governanceAuthErrorResponse(error);
+    if (authorizationFailure) return authorizationFailure;
+    throw error;
+  }
+
   let body: unknown;
 
   try {
@@ -89,16 +111,15 @@ export async function POST(req: Request) {
     body = {};
   }
 
-  const packKey = String(
-    (body as { pack?: unknown })?.pack || "",
-  ).toLowerCase();
+  const requestedPack = (body as { pack?: unknown })?.pack;
+  const packKey = typeof requestedPack === "string" ? requestedPack.toLowerCase() : "";
 
   const rawReturnTo = String(
     (body as { returnTo?: unknown })?.returnTo || "",
   ).trim();
 
   const returnTo =
-    rawReturnTo.startsWith("/") && !rawReturnTo.startsWith("//")
+    rawReturnTo.startsWith("/") && !rawReturnTo.startsWith("//") && !rawReturnTo.includes("\\")
       ? rawReturnTo
       : "/review-desk";
 
@@ -137,8 +158,7 @@ export async function POST(req: Request) {
     );
   }
 
-  const headerStore = await headers();
-  const origin = headerStore.get("origin") || safeBaseUrl();
+  const origin = safeBaseUrl();
 
   try {
     const session = await stripe.checkout.sessions.create({

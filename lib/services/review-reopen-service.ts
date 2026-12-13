@@ -1,13 +1,7 @@
-﻿import prisma from "@/lib/prisma";
-import { reverseReviewCredits } from "@/lib/services/review-credit-ledger-service";
-
-function safeStr(value: unknown) {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function upper(value: unknown) {
-  return safeStr(value).toUpperCase();
-}
+import prisma from "@/lib/prisma";
+import {
+  resolveLockedReviewCreditState,
+} from "@/lib/services/review-credit-ledger-service";
 
 type ReopenAssessmentRunInput = {
   assessmentRunId: number;
@@ -19,234 +13,402 @@ export type ReopenAssessmentRunResult = {
   body: Record<string, unknown>;
 };
 
-type AssessmentRunRow = {
-  id: number;
-  organizationId: number;
-  vendorId: number;
-  status: string;
-};
+function positiveId(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value > 0 &&
+    value <= 2147483647
+  );
+}
 
-type ReviewRow = {
+function upper(value: unknown): string {
+  return typeof value === "string"
+    ? value.trim().toUpperCase()
+    : "";
+}
+
+function reject(
+  status: number,
+  error: string,
+): ReopenAssessmentRunResult {
+  return {
+    status,
+    body: { ok: false, error },
+  };
+}
+
+type ReviewReleaseRow = {
   assignmentId: number;
-  responseId: number | null;
-  assignmentStatus: string | null;
   releaseState: string | null;
   intent: string | null;
 };
 
-async function reverseReservedCreditsForAssignment(input: {
-  organizationId: number;
-  assessmentRunId: number;
-  assignmentId: number;
-  actorUserId: string | null;
-  reason: string;
-}) {
-  return prisma.$transaction(async (tx) => {
-    const assignmentRows = await tx.$queryRaw<
-      Array<{
-        reviewRequestId: number | null;
-        vendorId: number;
-      }>
-    >`
-      select
-        "reviewRequestId",
-        "vendorId"
-      from "ReviewAssignment"
-      where id = ${input.assignmentId}
-      limit 1
-    `;
-
-    const assignment = assignmentRows[0];
-
-    if (!assignment) {
-      return {
-        eventKey:
-          `assessment-run:${input.assessmentRunId}:review:${input.assignmentId}:reversal`,
-        reversedCredits: 0,
-        reservedCredits: 0,
-        consumedCredits: 0,
-        reused: false,
-      };
-    }
-
-    return reverseReviewCredits(tx, {
-      organizationId: input.organizationId,
-      assignmentId: input.assignmentId,
-      reviewRequestId: assignment.reviewRequestId,
-      vendorId: assignment.vendorId,
-      actorUserId: input.actorUserId,
-      assessmentRunId: input.assessmentRunId,
-      source: "assessment_run_reopen",
-      reason: input.reason,
-      eventKey:
-        `assessment-run:${input.assessmentRunId}:review:${input.assignmentId}:reversal`,
-      note:
-        "Reversed reserved Truvern credits because assessment run was reopened.",
-      metadata: {
-        assessmentRunId: input.assessmentRunId,
-      },
-    });
-  });
-}
-
 export async function reopenAssessmentRun(
   input: ReopenAssessmentRunInput,
 ): Promise<ReopenAssessmentRunResult> {
-  const result = await prisma.$transaction(async (tx) => {
-    const runRows = await tx.$queryRaw<AssessmentRunRow[]>`
-      select
-        id,
-        "organizationId",
-        "vendorId",
-        status::text as status
-      from "AssessmentRun"
-      where id = ${input.assessmentRunId}
-      limit 1
-    `;
+  if (!positiveId(input.assessmentRunId)) {
+    return reject(400, "Invalid assessment run.");
+  }
 
-    const run = runRows[0];
+  if (
+    typeof input.actorUserId !== "string" ||
+    !input.actorUserId.trim()
+  ) {
+    return reject(401, "Authentication required.");
+  }
 
-    if (!run) {
-      return {
-        status: 404,
-        body: {
-          ok: false,
-          error: "Assessment run not found.",
+  return prisma.$transaction(
+    async (tx): Promise<ReopenAssessmentRunResult> => {
+      const initial = await tx.assessmentRun.findUnique({
+        where: { id: input.assessmentRunId },
+        select: {
+          id: true,
+          organizationId: true,
+          vendorId: true,
+          assessmentId: true,
         },
-        run: null,
-        reversalAssignments: [] as number[],
-      };
-    }
+      });
 
-    await tx.$executeRaw`
-      select pg_advisory_xact_lock(
-        ${run.organizationId}::int,
-        ${run.id}::int
-      )
-    `;
+      if (!initial) {
+        return reject(404, "Assessment run not found.");
+      }
 
-    const reviewRows = await tx.$queryRaw<ReviewRow[]>`
-      select
-        ra.id as "assignmentId",
-        rr.id as "responseId",
-        ra.status::text as "assignmentStatus",
-        rr.responses->>'releaseState' as "releaseState",
-        rr.responses->>'intent' as intent
-      from "ReviewAssignment" ra
-      join "ReviewRequest" req on req.id = ra."reviewRequestId"
-      left join lateral (
-        select id, responses
-        from "ReviewResponse"
-        where "reviewAssignmentId" = ra.id
-        order by "updatedAt" desc
-        limit 1
-      ) rr on true
-      where req."organizationId" = ${run.organizationId}
-        and req."vendorId" = ${run.vendorId}
-        and (
-          lower(coalesce(ra.note, '')) like '%truvern%'
-          or lower(coalesce(req.title, '')) like '%truvern%'
-          or lower(coalesce(req.note, '')) like '%truvern%'
-          or upper(coalesce(rr.responses->>'assignmentType', '')) = 'TRUVERN'
+      if (
+        !positiveId(initial.organizationId) ||
+        !positiveId(initial.vendorId) ||
+        !positiveId(initial.assessmentId)
+      ) {
+        return reject(
+          409,
+          "Assessment run association cannot be verified.",
+        );
+      }
+
+      await tx.$executeRaw`
+        select pg_advisory_xact_lock(
+          1414682179::bigint * 4294967296::bigint +
+          ${initial.organizationId}::bigint
         )
-      order by ra."updatedAt" desc, ra.id desc
-    `;
+      `;
 
-    const lockedReview = reviewRows.find((row) => {
-      const releaseState = upper(row.releaseState);
-      const intent = upper(row.intent);
+      await tx.$executeRaw`
+        select pg_advisory_xact_lock(
+          ${initial.organizationId}::int,
+          ${initial.id}::int
+        )
+      `;
 
-      return (
-        releaseState === "RELEASED" ||
-        releaseState === "CONFIRMED" ||
-        intent === "RELEASE"
-      );
-    });
-
-    if (lockedReview) {
-      return {
-        status: 409,
-        body: {
-          ok: false,
-          error:
-            "This assessment cannot be reopened because a Truvern governance outcome has already been released or confirmed.",
-          assignmentId: lockedReview.assignmentId,
-          releaseState: lockedReview.releaseState,
+      const run = await tx.assessmentRun.findUnique({
+        where: { id: initial.id },
+        select: {
+          id: true,
+          organizationId: true,
+          vendorId: true,
+          assessmentId: true,
+          status: true,
         },
-        run: null,
-        reversalAssignments: [] as number[],
+      });
+
+      if (
+        !run ||
+        run.organizationId !== initial.organizationId ||
+        run.vendorId !== initial.vendorId ||
+        run.assessmentId !== initial.assessmentId
+      ) {
+        return reject(
+          409,
+          "Assessment run context changed.",
+        );
+      }
+
+      const assessment = await tx.assessment.findUnique({
+        where: { id: initial.assessmentId },
+        select: {
+          id: true,
+          organizationId: true,
+          vendorId: true,
+          reviewAssignmentId: true,
+        },
+      });
+
+      if (
+        !assessment ||
+        assessment.organizationId !== run.organizationId ||
+        assessment.vendorId !== run.vendorId
+      ) {
+        return reject(
+          409,
+          "Assessment association is inconsistent.",
+        );
+      }
+
+      const requests = await tx.reviewRequest.findMany({
+        where: {
+          assessmentId: assessment.id,
+        },
+        select: {
+          id: true,
+          organizationId: true,
+          vendorId: true,
+        },
+        orderBy: { id: "asc" },
+      });
+
+      if (
+        requests.some(
+          (request) =>
+            request.organizationId !== run.organizationId ||
+            request.vendorId !== run.vendorId,
+        )
+      ) {
+        return reject(
+          409,
+          "Review request association is inconsistent.",
+        );
+      }
+
+      const requestIds = requests.map(
+        (request) => request.id,
+      );
+
+      const assignments = await tx.reviewAssignment.findMany({
+        where: {
+          OR: [
+            { reviewRequestId: { in: requestIds } },
+            ...(assessment.reviewAssignmentId === null
+              ? []
+              : [{ id: assessment.reviewAssignmentId }]),
+          ],
+        },
+        select: {
+          id: true,
+          organizationId: true,
+          vendorId: true,
+          reviewRequestId: true,
+          assignmentType: true,
+          status: true,
+        },
+        orderBy: { id: "asc" },
+      });
+
+      if (
+        assessment.reviewAssignmentId !== null &&
+        !assignments.some(
+          (assignment) =>
+            assignment.id === assessment.reviewAssignmentId,
+        )
+      ) {
+        return reject(
+          409,
+          "Direct review assignment is missing.",
+        );
+      }
+
+      for (const assignment of assignments) {
+        if (
+          assignment.organizationId !== run.organizationId ||
+          assignment.vendorId !== run.vendorId ||
+          assignment.reviewRequestId === null ||
+          !requestIds.includes(assignment.reviewRequestId)
+        ) {
+          return reject(
+            409,
+            "Review assignment association is inconsistent.",
+          );
+        }
+      }
+
+      // Do not attribute an unlinked managed review to
+      // this assessment solely because the vendor matches.
+
+      const ambiguous = await tx.reviewAssignment.findFirst({
+        where: {
+          organizationId: run.organizationId,
+          vendorId: initial.vendorId,
+          assignmentType: {
+            equals: "TRUVERN",
+            mode: "insensitive",
+          },
+          OR: [
+            { reviewRequestId: null },
+            {
+              reviewRequest: {
+                is: { assessmentId: null },
+              },
+            },
+          ],
+        },
+        select: { id: true },
+      });
+
+      if (ambiguous) {
+        return reject(
+          409,
+          "Historical managed review association is unresolved.",
+        );
+      }
+
+      const managed = assignments.filter(
+        (assignment) =>
+          upper(assignment.assignmentType) === "TRUVERN",
+      );
+
+      // Assessment-level identity is insufficient when
+      // multiple runs share the same assessment.
+
+      if (managed.length > 0) {
+        const runCount = await tx.assessmentRun.count({
+          where: { assessmentId: assessment.id },
+        });
+
+        if (runCount !== 1) {
+          return reject(
+            409,
+            "Managed review cannot be attributed to one assessment run.",
+          );
+        }
+      }
+
+      for (const assignment of managed) {
+        await tx.$executeRaw`
+          select pg_advisory_xact_lock(
+            ${run.organizationId}::int,
+            ${assignment.id}::int
+          )
+        `;
+
+        const current = await tx.reviewAssignment.findUnique({
+          where: { id: assignment.id },
+          select: {
+            id: true,
+            organizationId: true,
+            vendorId: true,
+            reviewRequestId: true,
+            assignmentType: true,
+            status: true,
+          },
+        });
+
+        if (
+          !current ||
+          current.organizationId !== assignment.organizationId ||
+          current.vendorId !== assignment.vendorId ||
+          current.reviewRequestId !== assignment.reviewRequestId ||
+          current.assignmentType !== assignment.assignmentType ||
+          current.status !== assignment.status
+        ) {
+          return reject(
+            409,
+            "Managed review context changed.",
+          );
+        }
+
+        const releases = await tx.$queryRaw<ReviewReleaseRow[]>`
+          select
+            "reviewAssignmentId" as "assignmentId",
+            responses->>'releaseState' as "releaseState",
+            responses->>'intent' as intent
+          from "ReviewResponse"
+          where "reviewAssignmentId" = ${current.id}
+        `;
+
+        if (
+          releases.some((response) => {
+            const state = upper(response.releaseState);
+
+            return (
+              state === "RELEASED" ||
+              state === "CONFIRMED" ||
+              upper(response.intent) === "RELEASE"
+            );
+          })
+        ) {
+          return reject(
+            409,
+            "This assessment cannot be reopened because a Truvern governance outcome has already been released or confirmed.",
+          );
+        }
+
+        const credit = await resolveLockedReviewCreditState(
+          tx,
+          {
+            organizationId: current.organizationId,
+            assignmentId: current.id,
+            reviewRequestId: current.reviewRequestId,
+            vendorId: current.vendorId,
+          },
+        );
+
+        if (credit.resolution.state === "CONSUMED") {
+          return reject(
+            409,
+            "A consumed managed review cannot be cancelled by assessment reopening.",
+          );
+        }
+
+        if (credit.resolution.state === "RESERVED") {
+          return reject(
+            409,
+            "Cancel the eligible managed review before reopening this assessment.",
+          );
+        }
+
+        if (credit.resolution.state !== "UNRESERVED") {
+          throw new Error(
+            "UNRECOGNIZED_REVIEW_CREDIT_STATE",
+          );
+        }
+
+        // Reopening is not a review cancellation.
+        // Never leave an active managed review unfunded.
+
+        if (
+          !["CANCELLED", "CANCELED"].includes(
+            upper(current.status),
+          )
+        ) {
+          return reject(
+            409,
+            "Managed review must be resolved before assessment reopening.",
+          );
+        }
+      }
+
+      const updated = await tx.assessmentRun.updateMany({
+        where: {
+          id: run.id,
+          organizationId: run.organizationId,
+          assessmentId: assessment.id,
+          vendorId: initial.vendorId,
+          status: run.status,
+        },
+        data: {
+          status: "IN_PROGRESS",
+          completedAt: null,
+        },
+      });
+
+      if (updated.count !== 1) {
+        throw new Error(
+          "ASSESSMENT_REOPEN_UPDATE_CONFLICT",
+        );
+      }
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          assessmentRunId: run.id,
+          previousStatus: run.status,
+          status: "IN_PROGRESS",
+          relatedReviewAssignments: managed.map(
+            (assignment) => assignment.id,
+          ),
+          creditReversals: [],
+        },
       };
-    }
-
-    await tx.$executeRaw`
-      update "AssessmentRun"
-      set
-        status = 'IN_PROGRESS'::"AssessmentStatus",
-        "submittedAt" = null,
-        "completedAt" = null,
-        "updatedAt" = now()
-      where id = ${run.id}
-    `;
-
-    const reversalAssignments = reviewRows.map(
-      (row) => row.assignmentId,
-    );
-
-    return {
-      status: 200,
-      body: {
-        ok: true,
-        assessmentRunId: run.id,
-        previousStatus: run.status,
-        status: "IN_PROGRESS",
-        relatedReviewAssignments: reversalAssignments,
-      },
-      reversalAssignments,
-      run,
-    };
-  });
-
-  if (result.status !== 200) {
-    return {
-      status: result.status,
-      body: result.body,
-    };
-  }
-
-  if (!result.run) {
-    return {
-      status: 500,
-      body: {
-        ok: false,
-        error:
-          "Assessment run context was not returned from reopen transaction.",
-      },
-    };
-  }
-
-  const reversals: Array<Record<string, unknown>> = [];
-
-  for (const assignmentId of result.reversalAssignments) {
-    const reversal = await reverseReservedCreditsForAssignment({
-      organizationId: result.run.organizationId,
-      assessmentRunId: result.run.id,
-      assignmentId,
-      actorUserId: input.actorUserId,
-      reason: "assessment_run_reopened",
-    });
-
-    reversals.push({
-      assignmentId,
-      ...reversal,
-    });
-  }
-
-  return {
-    status: 200,
-    body: {
-      ...result.body,
-      creditReversals: reversals,
     },
-  };
+    { isolationLevel: "ReadCommitted" },
+  );
 }
-

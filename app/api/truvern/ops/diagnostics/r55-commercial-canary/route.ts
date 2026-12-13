@@ -1,3 +1,11 @@
+
+import { persistApiOrganizationFindFirst as __dr9b_persistApiOrganizationFindFirst } from "@/lib/repositories/api-persistence-extension-repository";
+import { findFirstVendor as __dr9b_findFirstVendor } from "@/lib/repositories/vendor-repository";
+import { persistApiAssessmentFindMany as __dr9b_persistApiAssessmentFindMany } from "@/lib/repositories/api-persistence-extension-repository";
+import { persistApiReviewRequestFindMany as __dr9b_persistApiReviewRequestFindMany } from "@/lib/repositories/api-persistence-extension-repository";
+import { aggregateTruvernCreditLedger as __dr9b_aggregateTruvernCreditLedger } from "@/lib/repositories/review-credit-ledger-repository";
+import { persistApiTruvernCreditLedgerEntryFindMany as __dr9b_persistApiTruvernCreditLedgerEntryFindMany } from "@/lib/repositories/api-persistence-extension-repository";
+import { persistApiCommunicationConversationFindMany as __dr9b_persistApiCommunicationConversationFindMany } from "@/lib/repositories/api-persistence-extension-repository";
 import { NextRequest, NextResponse } from "next/server";
 import prisma from "@/lib/prisma";
 import { isTruvernOperator } from "@/lib/truvern-ops-access";
@@ -172,7 +180,7 @@ export async function GET(
   }
 
   const organization =
-    await prisma.organization.findFirst({
+    await __dr9b_persistApiOrganizationFindFirst({
       where: {
         id: organizationId,
       },
@@ -181,7 +189,7 @@ export async function GET(
         name: true,
         planTier: true,
       },
-    });
+    }, prisma);
 
   if (!organization) {
     return json(
@@ -193,7 +201,7 @@ export async function GET(
   }
 
   const vendor =
-    await prisma.vendor.findFirst({
+    await __dr9b_findFirstVendor({
       where: {
         id: vendorId,
         organizationId,
@@ -221,7 +229,7 @@ export async function GET(
           },
         },
       },
-    });
+    }, prisma);
 
   if (!vendor) {
     return json(
@@ -242,7 +250,7 @@ export async function GET(
     );
 
   const matchingAssessments =
-    await prisma.assessment.findMany({
+    await __dr9b_persistApiAssessmentFindMany({
       where: {
         organizationId,
         vendorId,
@@ -274,7 +282,7 @@ export async function GET(
         createdAt: true,
         updatedAt: true,
       },
-    });
+    }, prisma);
 
   const launchReuseSearchCandidate =
     matchingAssessments
@@ -318,7 +326,7 @@ export async function GET(
   }
 
   const reviewRequests =
-    await prisma.reviewRequest.findMany({
+    await __dr9b_persistApiReviewRequestFindMany({
       where: {
         organizationId,
         vendorId,
@@ -361,7 +369,7 @@ export async function GET(
           },
         },
       },
-    });
+    }, prisma);
 
   const assignments =
     reviewRequests.flatMap(
@@ -387,7 +395,7 @@ export async function GET(
     );
 
   const creditAggregate =
-    await prisma.truvernCreditLedgerEntry.aggregate({
+    await __dr9b_aggregateTruvernCreditLedger({
       where: {
         organizationId,
         status: "POSTED",
@@ -397,10 +405,10 @@ export async function GET(
         reservedDelta: true,
         consumedDelta: true,
       },
-    });
+    }, prisma);
 
   const creditLedgerEvents =
-    await prisma.truvernCreditLedgerEntry.findMany({
+    await __dr9b_persistApiTruvernCreditLedgerEntryFindMany({
       where: {
         organizationId,
         vendorId,
@@ -423,7 +431,7 @@ export async function GET(
       orderBy: {
         id: "asc",
       },
-    });
+    }, prisma);
   const availableCredits =
     Number(
       creditAggregate
@@ -445,8 +453,12 @@ export async function GET(
         .consumedDelta ?? 0,
     );
 
-  const effectiveCreditCost =
+  const effectiveCreditCost = 1;
+  const observedConfiguredCreditCost =
     configuredReviewCreditCost();
+  const creditCostConfigurationMatchesPolicy =
+    process.env.TRUVERN_REVIEW_CREDIT_COST === undefined ||
+    String(process.env.TRUVERN_REVIEW_CREDIT_COST).trim() === "1";
 
   const deliveryRecipients =
     defaultDeliveryRecipients({
@@ -463,7 +475,7 @@ export async function GET(
 
   const conversations =
     assessment
-      ? await prisma.communicationConversation.findMany({
+      ? await __dr9b_persistApiCommunicationConversationFindMany({
           where: {
             organizationId,
             assessmentId:
@@ -511,7 +523,7 @@ export async function GET(
               },
             },
           },
-        })
+        }, prisma)
       : [];
 
   const outboundMessages =
@@ -744,6 +756,8 @@ export async function GET(
             }),
           ),
         effectiveCreditCost,
+        observedConfiguredCreditCost,
+        creditCostConfigurationMatchesPolicy,
         exactOneCreditCost:
           effectiveCreditCost === 1,
         availableCredits,

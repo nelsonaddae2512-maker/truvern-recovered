@@ -522,6 +522,9 @@ export async function requestOpenAiRemediationReview(
   input: RemediationReviewInput,
   config: OpenAiRemediationReviewConfig,
 ): Promise<OpenAiRemediationReviewResponse> {
+  if (process.env.VERCEL_ENV === "preview") {
+    throw new Error("TRUVERN_PREVIEW_AI_DISABLED");
+  }
   const apiKey =
     requireNonEmptyString(
       config.apiKey,

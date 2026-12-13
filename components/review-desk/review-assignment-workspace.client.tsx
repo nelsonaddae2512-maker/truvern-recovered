@@ -155,6 +155,7 @@ type TruvernCreditRouteResponse = {
 type WorkspaceTab = "overview" | "questionnaire" | "evidence" | "findings" | "release" | "history";
 
 type Props = {
+  expectedReservationEventKey?: string | null;
   vendor: { id: number; name: string; category: string | null; organizationId?: number | null };
     canManageTruvernReview?: boolean;
   planTier?: string | null;
@@ -322,6 +323,7 @@ function sectionFromText(
 }
 
 export default function ReviewAssignmentWorkspace({
+  expectedReservationEventKey = null,
   vendor,
   canManageTruvernReview = false,
   planTier,
@@ -455,7 +457,9 @@ export default function ReviewAssignmentWorkspace({
     isTruvern &&
     assignmentStatus === "PENDING" &&
     !outcomeReleased &&
-    !outcomeConfirmed;
+    !outcomeConfirmed &&
+    typeof expectedReservationEventKey === "string" &&
+    expectedReservationEventKey.length > 0;
   const normalizedMembershipTier = String(planTier || "FREE").toUpperCase();
 
   const hasTruvernOpsOverride =
@@ -1148,6 +1152,11 @@ const initialFinalAssessment =
   }
 
   async function unassignReview() {
+    if (isTruvern && !canCancelPendingTruvernReview) {
+      setMessage("Refresh the review before cancelling.");
+      return;
+    }
+
     if (editingLocked && !canCancelPendingTruvernReview) return;
 
     try {
@@ -1163,6 +1172,9 @@ const initialFinalAssessment =
           },
           body: JSON.stringify({
             action: "unassign",
+            ...(isTruvern
+              ? { expectedReservationEventKey }
+              : {}),
           }),
         },
       );

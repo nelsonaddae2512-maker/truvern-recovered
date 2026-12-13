@@ -1,4 +1,10 @@
-﻿import { NextResponse } from "next/server";
+﻿
+import { findTruvernFrameworkAssessment as __dr9b_findTruvernFrameworkAssessment } from "@/lib/repositories/truvern-framework-assessment-repository";
+import { countTruvernRemediationRequests as __dr9b_countTruvernRemediationRequests } from "@/lib/repositories/truvern-remediation-request-repository";
+import { countTruvernAssessmentFindings as __dr9b_countTruvernAssessmentFindings } from "@/lib/repositories/truvern-assessment-finding-repository";
+import { countTruvernAssessmentAttestations as __dr9b_countTruvernAssessmentAttestations } from "@/lib/repositories/truvern-assessment-attestation-repository";
+import { persistApiAuditLogCount as __dr9b_persistApiAuditLogCount } from "@/lib/repositories/api-persistence-extension-repository";
+import { NextResponse } from "next/server";
 
 import prisma from "@/lib/prisma";
 import { requireOpsAccess } from "@/lib/auth/truvern-governance";
@@ -23,7 +29,7 @@ export async function GET() {
     await requireOpsAccess();
 
     const assessment =
-      await prisma.truvernFrameworkAssessment.findUnique({
+      await __dr9b_findTruvernFrameworkAssessment({
         where: {
           id: CANARY_ID,
         },
@@ -55,7 +61,7 @@ export async function GET() {
             },
           },
         },
-      });
+      }, prisma);
 
     if (!assessment) {
       return NextResponse.json(
@@ -70,16 +76,16 @@ export async function GET() {
     }
 
     const remediationCount =
-      await prisma.truvernRemediationRequest.count({
+      await __dr9b_countTruvernRemediationRequests({
         where: {
           finding: {
             assessmentId: CANARY_ID,
           },
         },
-      });
+      }, prisma);
 
     const unresolvedFindingCount =
-      await prisma.truvernAssessmentFinding.count({
+      await __dr9b_countTruvernAssessmentFindings({
         where: {
           assessmentId: CANARY_ID,
           OR: [
@@ -103,10 +109,10 @@ export async function GET() {
             },
           ],
         },
-      });
+      }, prisma);
 
     const unresolvedRemediationCount =
-      await prisma.truvernRemediationRequest.count({
+      await __dr9b_countTruvernRemediationRequests({
         where: {
           finding: {
             assessmentId: CANARY_ID,
@@ -120,10 +126,10 @@ export async function GET() {
             ],
           },
         },
-      });
+      }, prisma);
 
     const unresolvedAttestationCount =
-      await prisma.truvernAssessmentAttestation.count({
+      await __dr9b_countTruvernAssessmentAttestations({
         where: {
           assessmentId: CANARY_ID,
           status: {
@@ -134,10 +140,10 @@ export async function GET() {
             ],
           },
         },
-      });
+      }, prisma);
 
     const scoreAuditCount =
-      await prisma.auditLog.count({
+      await __dr9b_persistApiAuditLogCount({
         where: {
           entityType:
             "TruvernFrameworkAssessment",
@@ -146,10 +152,10 @@ export async function GET() {
           action:
             "FRAMEWORK_ASSESSMENT_SCORED",
         },
-      });
+      }, prisma);
 
     const findingsAuditCount =
-      await prisma.auditLog.count({
+      await __dr9b_persistApiAuditLogCount({
         where: {
           entityType:
             "TruvernFrameworkAssessment",
@@ -158,10 +164,10 @@ export async function GET() {
           action:
             "FRAMEWORK_FINDINGS_GENERATED",
         },
-      });
+      }, prisma);
 
     const releaseAuditCount =
-      await prisma.auditLog.count({
+      await __dr9b_persistApiAuditLogCount({
         where: {
           entityType:
             "TruvernFrameworkAssessment",
@@ -170,7 +176,7 @@ export async function GET() {
           action:
             "FRAMEWORK_RELEASE_CONFIRMED",
         },
-      });
+      }, prisma);
 
     const metadata =
       assessment.metadata &&

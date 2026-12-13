@@ -4,6 +4,7 @@ import { notFound, redirect } from "next/navigation";
 import prisma from "@/lib/prisma";
 import ReviewDeskSubmissionActions from "@/components/review-desk/review-desk-intake-actions.client";
 import ReviewAssignmentWorkspace from "@/components/review-desk/review-assignment-workspace.client";
+import { readWorkspaceReservationIdentity } from "@/lib/services/review-workspace-reservation-identity";
 import { isTruvernOperator } from "@/lib/truvern-ops-access";
 import ClaimReviewButton from "@/components/review-desk/claim-review-button.client";
 import {
@@ -1989,6 +1990,20 @@ return (
 
           {assignment ? (
 <ReviewAssignmentWorkspace
+                expectedReservationEventKey={
+                  await readWorkspaceReservationIdentity({
+                    assignmentId: Number(assignment.id),
+                    organizationId: Number(assignment.organizationId),
+                    vendorId: Number(assignment.vendorId),
+                    reviewRequestId:
+                      assignment.reviewRequestId == null
+                        ? null
+                        : Number(assignment.reviewRequestId),
+                    assignmentType: String(assignment.assignmentType ?? ""),
+                    status: String(assignment.status ?? ""),
+                    updatedAt: assignment.updatedAt ?? null,
+                  })
+                }
               canManageTruvernReview={canManageTruvernReview}
               vendor={{
                 id: vendor.id,

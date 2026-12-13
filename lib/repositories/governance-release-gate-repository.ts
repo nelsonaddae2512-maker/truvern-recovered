@@ -35,9 +35,10 @@ export async function readGovernanceReleaseGateAssignment(
 }
 
 export async function readGovernanceReleaseGateCounts(
-  reviewAssignmentId: any,
-): Promise<any[]> {
-  return prisma.$queryRaw<any[]>`
+  reviewAssignmentId: number,
+  client: Pick<typeof prisma, "$queryRaw"> = prisma,
+): Promise<{ totalPackages: number; readyPackages: number; blockedPackages: number }[]> {
+  return client.$queryRaw`
     select
       count(*)::int as "totalPackages",
       count(*) filter (

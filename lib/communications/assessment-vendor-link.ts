@@ -179,8 +179,8 @@ export async function sendAssessmentVendorLink(input: {
       : null;
 
   const appUrl =
-    process.env.NEXT_PUBLIC_APP_URL ||
-    "http://localhost:3000";
+    (process.env.VERCEL_ENV === "preview" ? (() => { const origin = process.env.NEXT_PUBLIC_APP_URL; if (origin !== "https://truvern-preview-validation.vercel.app") { throw new Error("TRUVERN_PREVIEW_ORIGIN_REJECTED"); } return origin; })() : (process.env.NEXT_PUBLIC_APP_URL ||
+    "http://localhost:3000"));
 
   const vendorUrl =
     `${appUrl}/vendor-assessment/${assessment.token}`;

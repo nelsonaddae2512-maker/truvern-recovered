@@ -40,6 +40,13 @@ function reminderLabel(days: number) {
 }
 
 export async function GET(req: Request) {
+  if (process.env.VERCEL_ENV === "preview") {
+    return json(503, {
+      ok: false,
+      error: "TRUVERN_PREVIEW_CRON_DISABLED",
+    });
+  }
+
   try {
   const secret = process.env.CRON_SECRET;
   const authorization = req.headers.get("authorization");

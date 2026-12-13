@@ -50,6 +50,7 @@ export function generateGovernanceSigningKeyPair() {
 }
 
 function resolvePrivateKey() {
+  if (process.env.VERCEL_ENV === "preview") { throw new Error("TRUVERN_PREVIEW_GOVERNANCE_SIGNING_DISABLED"); }
   const privateKeyPem =
     process.env.GOVERNANCE_PRIVATE_KEY?.trim();
 

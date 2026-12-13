@@ -20,6 +20,22 @@ function parseId(value: string) {
 }
 
 function parseOpsUsers() {
+  if (process.env.VERCEL_ENV === "preview") {
+    const configured = String(process.env.TRUVERN_OPS_USERS ?? "")
+      .split(",")
+      .map((value) => value.trim())
+      .filter(Boolean);
+
+    if (
+      configured.length === 1 &&
+      configured[0] === "user_3N2nVsIL1jzeq5ofoch7KScPQrd"
+    ) {
+      return ["user_3N2nVsIL1jzeq5ofoch7KScPQrd"];
+    }
+
+    return [];
+  }
+
   return String(process.env.TRUVERN_OPS_USERS || "")
     .split(",")
     .map((item) => item.trim())

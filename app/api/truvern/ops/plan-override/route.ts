@@ -1,6 +1,9 @@
 import { auth } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
 import prisma from "@/lib/prisma";
+import {
+  acquireOrganizationReviewCreditLock,
+} from "@/lib/repositories/review-credit-ledger-repository";
 import { requireTruvernOperator } from "@/lib/truvern-ops-access";
 import {
   insertPlanOverrideLedgerEntry,
@@ -54,6 +57,11 @@ export async function POST(req: Request) {
     }
 
     const result = await prisma.$transaction(async (tx) => {
+      await acquireOrganizationReviewCreditLock(
+        tx,
+        organizationId,
+      );
+
       const rows =
         await readOrganizationForPlanOverride(tx, organizationId);
 
@@ -109,7 +117,7 @@ export async function POST(req: Request) {
           planTier: nextTier,
         },
       };
-    });
+    }, { isolationLevel: "ReadCommitted" });
 
     return NextResponse.redirect(
       new URL(`/truvern/ops/funding/${organizationId}`, req.url),

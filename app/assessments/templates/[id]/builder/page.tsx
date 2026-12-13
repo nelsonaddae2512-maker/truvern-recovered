@@ -1,8 +1,8 @@
-﻿import Link from "next/link";
+import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import type { ReactNode } from "react";
 import prisma from "@/lib/prisma";
-import { requireDbOrganization } from "@/lib/org-db";
+import { getStrictCustomerOrganizationActor } from "@/lib/auth/strict-customer-organization-actor";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -26,18 +26,20 @@ function clean(value: unknown) {
 async function requireOwnedCustomTemplate(
   templateId: number,
 ) {
-  const org =
-    await requireDbOrganization();
+  const actor = await getStrictCustomerOrganizationActor();
 
-  if ("_needsOrgSelection" in org) {
-    redirect("/dashboard");
+  if (
+    !actor ||
+    !["OWNER", "ADMIN", "ANALYST"].includes(actor.role)
+  ) {
+    throw new Error("Custom template editing is not authorized.");
   }
 
   const template =
     await prisma.assessmentTemplate.findFirst({
       where: {
         id: templateId,
-        organizationId: org.id,
+        organizationId: actor.organizationId,
         source: "CUSTOM",
         isSystem: false,
       },
@@ -438,12 +440,16 @@ export default async function TemplateBuilderPage({ params }: Props) {
 
   if (!templateId) return notFound();
 
-  const org =
-    await requireDbOrganization();
+  const actor = await getStrictCustomerOrganizationActor();
 
-  if ("_needsOrgSelection" in org) {
-    redirect("/dashboard");
+  if (
+    !actor ||
+    !["OWNER", "ADMIN", "ANALYST"].includes(actor.role)
+  ) {
+    throw new Error("Custom template editing is not authorized.");
   }
+
+  const org = { id: actor.organizationId };
 
   const template =
     await prisma.assessmentTemplate.findFirst({

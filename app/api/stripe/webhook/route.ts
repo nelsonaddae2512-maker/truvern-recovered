@@ -1,194 +1,64 @@
 import { revalidatePath } from "next/cache";
-import { headers } from "next/headers";
 import { NextResponse } from "next/server";
-import Stripe from "stripe";
+import type Stripe from "stripe";
 
 import { stripe } from "@/lib/stripe";
-import {
-  countStripeCreditEntriesByEventKey,
-  insertStripeCreditPurchase,
-} from "@/lib/repositories/stripe-credit-purchase-repository";
+import { insertStripeCreditPurchase, StripeCheckoutPostingConflict } from "@/lib/repositories/stripe-credit-purchase-repository";
+import { StripeCheckoutVerificationError, verifyPaidStripeCreditCheckout } from "@/lib/services/verified-stripe-credit-checkout";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-function safeInt(value: unknown, fallback = 0) {
-  const n = Number(value);
-  return Number.isFinite(n) ? Math.trunc(n) : fallback;
-}
-
-async function insertCreditPurchaseLedgerEntry(input: {
-  organizationId: number;
-  userId: string;
-  credits: number;
-  stripeSessionId: string;
-  stripePaymentIntentId?: string;
-  packKey?: string;
-  packName?: string;
-}) {
-  const eventKey = `stripe:checkout:${input.stripeSessionId}`;
-
-  const existingRows =
-    await countStripeCreditEntriesByEventKey(eventKey);
-
-  if ((existingRows?.[0]?.count ?? 0) > 0) {
-    return {
-      ok: true,
-      duplicate: true,
-      eventKey,
-    };
-  }
-
-  await insertStripeCreditPurchase({
-    organizationId: input.organizationId,
-    userId: input.userId,
-    eventKey,
-    credits: input.credits,
-    note: `Purchased ${input.credits} Truvern credit${input.credits === 1 ? "" : "s"} via Stripe Checkout.`,
-    metadataJson: JSON.stringify({
-      source: "stripe_checkout",
-      stripeSessionId: input.stripeSessionId,
-      stripePaymentIntentId: input.stripePaymentIntentId || null,
-      credits: input.credits,
-      packKey: input.packKey || null,
-      packName: input.packName || null,
-    }),
-  });
-
-  return {
-    ok: true,
-    inserted: true,
-    eventKey,
-  };
-}
-
 export async function POST(req: Request) {
+  if (process.env.VERCEL_ENV === "preview") {
+    return NextResponse.json({ ok: false, error: "TRUVERN_PREVIEW_STRIPE_WEBHOOK_DISABLED" }, { status: 503 });
+  }
+
   const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
-
   if (!webhookSecret) {
-    return NextResponse.json(
-      {
-        ok: false,
-        error: "STRIPE_WEBHOOK_SECRET is not configured.",
-      },
-      { status: 503 },
-    );
+    return NextResponse.json({ ok: false, error: "STRIPE_WEBHOOK_SECRET is not configured." }, { status: 503 });
   }
+  if (!stripe) return NextResponse.json({ ok: false, error: "Stripe is unavailable." }, { status: 503 });
 
-  if (!stripe) {
-    return NextResponse.json(
-      {
-        ok: false,
-        error: "Stripe is unavailable.",
-      },
-      { status: 503 },
-    );
-  }
-
-  const body = await req.text();
-  const headerStore = await headers();
-  const signature = headerStore.get("stripe-signature");
-
+  const signature = req.headers.get("stripe-signature");
   if (!signature) {
-    return NextResponse.json(
-      {
-        ok: false,
-        error: "Missing Stripe signature.",
-      },
-      { status: 400 },
-    );
+    return NextResponse.json({ ok: false, error: "Missing Stripe signature." }, { status: 400 });
   }
 
   let event: Stripe.Event;
-
   try {
-    event = stripe.webhooks.constructEvent(body, signature, webhookSecret);
-  } catch (error) {
-    return NextResponse.json(
-      {
-        ok: false,
-        error:
-          error instanceof Error
-            ? error.message
-            : "Invalid Stripe webhook signature.",
-      },
-      { status: 400 },
-    );
+    event = stripe.webhooks.constructEvent(await req.text(), signature, webhookSecret);
+  } catch {
+    return NextResponse.json({ ok: false, error: "Invalid Stripe webhook signature." }, { status: 400 });
+  }
+
+  if (event.type !== "checkout.session.completed" && event.type !== "checkout.session.async_payment_succeeded") {
+    return NextResponse.json({ ok: true });
+  }
+
+  const session = event.data.object;
+  if (session.payment_status !== "paid") {
+    return NextResponse.json({ ok: true, skipped: true, reason: "Checkout payment is not paid." });
   }
 
   try {
-    switch (event.type) {
-      case "checkout.session.completed":
-      case "checkout.session.async_payment_succeeded": {
-        const session = event.data.object as Stripe.Checkout.Session;
-
-        if (session.payment_status !== "paid") {
-          return NextResponse.json({
-            ok: true,
-            skipped: true,
-            reason: "Checkout payment is not paid.",
-          });
-        }
-
-        const metadata = session.metadata || {};
-
-        const organizationId = safeInt(
-          metadata.organizationId || metadata.orgId,
-          0,
-        );
-
-        const userId = String(metadata.userId || "").trim();
-        const credits = safeInt(metadata.credits, 0);
-
-        if (!organizationId || !userId || credits <= 0) {
-          return NextResponse.json({
-            ok: true,
-            skipped: true,
-            reason: "Missing required metadata.",
-          });
-        }
-
-        const ledgerResult = await insertCreditPurchaseLedgerEntry({
-          organizationId,
-          userId,
-          credits,
-          stripeSessionId: session.id,
-          stripePaymentIntentId:
-            typeof session.payment_intent === "string"
-              ? session.payment_intent
-              : undefined,
-          packKey: metadata.packKey,
-          packName: metadata.packName,
-        });
-
-        if (!ledgerResult.duplicate) {
-          revalidatePath("/billing/credits");
-          revalidatePath("/review-desk");
-        }
-
-        break;
-      }
-
-      default:
-        break;
+    const purchase = await verifyPaidStripeCreditCheckout(stripe, session, event.livemode);
+    const inserted = await insertStripeCreditPurchase(purchase);
+    if (inserted === 1) {
+      revalidatePath("/billing/credits");
+      revalidatePath("/review-desk");
+    } else if (inserted !== 0) {
+      throw new Error("STRIPE_CREDIT_INSERT_COUNT_CONFLICT");
     }
-
-    return NextResponse.json({
-      ok: true,
-    });
+    return NextResponse.json({ ok: true });
   } catch (error) {
-    return NextResponse.json(
-      {
-        ok: false,
-        error:
-          error instanceof Error
-            ? error.message
-            : "Webhook processing failed.",
-      },
-      { status: 500 },
-    );
+    if (error instanceof StripeCheckoutVerificationError) {
+      return NextResponse.json({ ok: false, error: error.message }, { status: 400 });
+    }
+    if (error instanceof StripeCheckoutPostingConflict) {
+      return NextResponse.json({ ok: false, error: "Checkout payment ownership or identity conflicts." }, { status: 409 });
+    }
+    return NextResponse.json({ ok: false, error: "Webhook processing failed." }, { status: 500 });
   }
 }
-
-

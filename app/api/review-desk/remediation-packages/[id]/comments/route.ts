@@ -1,3 +1,7 @@
+
+import { persistApiRemediationPackageFindUnique as __dr9b_persistApiRemediationPackageFindUnique } from "@/lib/repositories/api-persistence-extension-repository";
+import { persistApiRemediationMessageFindMany as __dr9b_persistApiRemediationMessageFindMany } from "@/lib/repositories/api-persistence-extension-repository";
+import { persistApiRemediationMessageCreate as __dr9b_persistApiRemediationMessageCreate } from "@/lib/repositories/api-persistence-extension-repository";
 import { NextResponse } from "next/server";
 import { governanceAuthErrorResponse } from "@/lib/auth/governance-auth-errors";
 import {
@@ -45,7 +49,7 @@ function canAccessPackage(
 }
 
 async function loadPackage(packageId: number) {
-  return prisma.remediationPackage.findUnique({
+  return __dr9b_persistApiRemediationPackageFindUnique({
     where: {
       id: packageId,
     },
@@ -56,7 +60,7 @@ async function loadPackage(packageId: number) {
       organizationId: true,
       sourceKey: true,
     },
-  });
+  }, prisma);
 }
 
 export async function GET(
@@ -114,7 +118,7 @@ export async function GET(
     }
 
     const comments =
-      await prisma.remediationMessage.findMany({
+      await __dr9b_persistApiRemediationMessageFindMany({
         where: {
           packageId: pkg.id,
           visibility:
@@ -137,7 +141,7 @@ export async function GET(
             id: "asc",
           },
         ],
-      });
+      }, prisma);
 
     return NextResponse.json({
       ok: true,
@@ -263,7 +267,7 @@ export async function POST(
         : "Reviewer";
 
     const comment =
-      await prisma.remediationMessage.create({
+      await __dr9b_persistApiRemediationMessageCreate({
         data: {
           packageId:
             pkg.id,
@@ -298,7 +302,7 @@ export async function POST(
           visibility: true,
           createdAt: true,
         },
-      });
+      }, prisma);
 
     return NextResponse.json(
       {

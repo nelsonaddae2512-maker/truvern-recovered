@@ -7,17 +7,17 @@ type MasterSealHealth = {
 };
 
 async function loadHealth(): Promise<MasterSealHealth | null> {
-  const base =
-    process.env.NEXT_PUBLIC_SITE_URL ||
+  if (process.env.VERCEL_ENV === "preview" && process.env.APP_URL !== "https://truvern-preview-validation.vercel.app") return null;  const base =
+    (process.env.VERCEL_ENV === "preview" ? (() => { const origin = process.env.APP_URL; if (origin !== "https://truvern-preview-validation.vercel.app") { throw new Error("TRUVERN_PREVIEW_ORIGIN_REJECTED"); } return origin; })() : (process.env.NEXT_PUBLIC_SITE_URL ||
     process.env.APP_URL ||
-    "";
+    ""));
 
   const url = base
     ? `${base.replace(/\/$/, "")}/ops/health/master-seal.json`
     : "/ops/health/master-seal.json";
 
   try {
-    const res = await fetch(url, { cache: "no-store" });
+    const res = await fetch(url, { cache: "no-store", ...(process.env.VERCEL_ENV === "preview" ? { redirect: "error" as const } : {}) });
     if (!res.ok) return null;
     return (await res.json()) as MasterSealHealth;
   } catch {

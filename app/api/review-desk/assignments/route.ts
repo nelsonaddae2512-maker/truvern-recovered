@@ -1,3 +1,6 @@
+
+import { persistApiTruvernFrameworkAssessmentFindFirst as __dr9b_persistApiTruvernFrameworkAssessmentFindFirst } from "@/lib/repositories/api-persistence-extension-repository";
+import { createTruvernAssessmentResponses as __dr9b_createTruvernAssessmentResponses } from "@/lib/repositories/truvern-assessment-response-repository";
 import { randomBytes, randomUUID } from "node:crypto";
 import { sendAssessmentVendorLink } from "@/lib/communications/assessment-vendor-link";
 import { sendFrameworkAssessmentVendorLink } from "@/lib/communications/framework-assessment-vendor-link";
@@ -20,13 +23,20 @@ import {
 import { getCurrentOrgPlanTier } from "@/lib/billing/plan-access";
 import { createNotification } from "@/lib/notifications/create-notification";
 import { createReviewAssignment, findFirstReviewAssignment, updateReviewAssignment } from "@/lib/repositories/review-assignment-repository";
-import { aggregateTruvernCreditLedger, createTruvernCreditLedgerEntry, findFirstTruvernCreditLedgerEntry } from "@/lib/repositories/review-credit-ledger-repository";
+import {
+  aggregateTruvernCreditLedger,
+  acquireOrganizationReviewCreditLock,
+} from "@/lib/repositories/review-credit-ledger-repository";
+import {
+  reserveReviewCredits,
+} from "@/lib/services/review-credit-ledger-service";
 import { acquireReviewAssignmentAdvisoryLock } from "@/lib/repositories/review-assignment-lock-repository";
 import { readTruvernReviewTemplateSelection } from "@/lib/repositories/truvern-review-template-repository";
 import {
   getGovernanceActor,
   requireGovernanceCapability,
 } from "@/lib/auth/truvern-governance";
+import { governanceAuthErrorResponse } from "@/lib/auth/governance-auth-errors";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -64,7 +74,7 @@ function safeMode(v: unknown): "internal" | "truvern" | null {
 }
 
 function reviewCreditCost() {
-  return safeInt(process.env.TRUVERN_REVIEW_CREDIT_COST) ?? 1;
+  return 1;
 }
 
 function json(status: number, body: Record<string, unknown>) {
@@ -85,6 +95,22 @@ function truthy(v: unknown) {
 }
 
 function parseTruvernOpsUsers() {
+  if (process.env.VERCEL_ENV === "preview") {
+    const configured = String(process.env.TRUVERN_OPS_USERS ?? "")
+      .split(",")
+      .map((value) => value.trim())
+      .filter(Boolean);
+
+    if (
+      configured.length === 1 &&
+      configured[0] === "user_3N2nVsIL1jzeq5ofoch7KScPQrd"
+    ) {
+      return ["user_3N2nVsIL1jzeq5ofoch7KScPQrd"];
+    }
+
+    return [];
+  }
+
   return String(process.env.TRUVERN_OPS_USERS || "")
     .split(",")
     .map((item) => item.trim())
@@ -244,6 +270,25 @@ function addDays(days: number) {
   return new Date(Date.now() + days * 24 * 60 * 60 * 1000);
 }
 
+class ReviewDeskCreditRequiredError extends Error {
+  constructor(
+    public readonly responseBody: {
+      ok: false;
+      code: string;
+      error: string;
+      requiredCredits: number;
+      availableCredits: number;
+      reservedCredits: number;
+      consumedCredits: number;
+      eligiblePlan: TruvernEntitlement["eligiblePlan"];
+      fundingUrl: string;
+    },
+  ) {
+    super("TRUVERN_ACCESS_REQUIRED");
+    this.name = "ReviewDeskCreditRequiredError";
+  }
+}
+
 export async function POST(req: Request) {
   try {
     const { userId } = await auth();
@@ -335,10 +380,57 @@ export async function POST(req: Request) {
         };
       }
 
+      if (
+        typeof vendor.organizationId !== "number" ||
+        !Number.isSafeInteger(vendor.organizationId) ||
+        vendor.organizationId <= 0
+      ) {
+        throw new Error(
+          "REVIEW_CREDIT_ORGANIZATION_IDENTITY_INVALID",
+        );
+      }
+
+      await acquireOrganizationReviewCreditLock(
+        tx,
+        vendor.organizationId,
+      );
+
       await acquireReviewAssignmentAdvisoryLock(tx, {
         organizationId: vendor.organizationId,
         vendorId: vendor.id,
       });
+
+      const lockedVendor = await findVendor(
+        {
+          where: { id: vendor.id },
+          select: {
+            id: true,
+            name: true,
+            organizationId: true,
+          },
+        },
+        tx,
+      );
+
+      if (
+        !lockedVendor ||
+        lockedVendor.id !== vendor.id ||
+        lockedVendor.organizationId !== vendor.organizationId ||
+        lockedVendor.name !== vendor.name ||
+        (
+          actor.role !== "OPS" &&
+          actor.organizationId !== lockedVendor.organizationId
+        )
+      ) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            code: "REVIEW_VENDOR_IDENTITY_CHANGED",
+            error: "Vendor identity changed. Refresh and retry.",
+          },
+        };
+      }
       let selectedTemplate:
         | {
             id: number;
@@ -676,15 +768,19 @@ export async function POST(req: Request) {
 
         entitlement = await getTruvernEntitlement(tx, vendor.organizationId);
 
-        if (!entitlement.allowed) {
+        if (
+          !entitlement.allowed ||
+          !Number.isSafeInteger(entitlement.availableCredits) ||
+          entitlement.availableCredits < 1
+        ) {
           return {
             status: 402,
             body: {
               ok: false,
               code: "TRUVERN_ACCESS_REQUIRED",
               error:
-                "Truvern Expert Review requires available Truvern credits or an eligible plan.",
-              requiredCredits: entitlement.requiredCredits,
+                "Truvern Expert Review requires an available Truvern credit and applicable review eligibility.",
+              requiredCredits: 1,
               availableCredits: entitlement.availableCredits,
               reservedCredits: entitlement.reservedCredits,
               consumedCredits: entitlement.consumedCredits,
@@ -915,61 +1011,70 @@ export async function POST(req: Request) {
         }
       }
 
-      if (mode === "truvern" && entitlement) {
-        const cost = entitlement.requiredCredits;
-        const eventKey = `review:${assignment.id}:reservation`;
-        const shouldReserveCredits = entitlement.reason === "credits";
+      if (mode === "truvern") {
+        if (!entitlement) {
+          throw new Error(
+            "REVIEW_CREDIT_ENTITLEMENT_MISSING",
+          );
+        }
 
-        if (shouldReserveCredits) {
-          const existingReservation =
-            await findFirstTruvernCreditLedgerEntry({
-              where: {
-                reviewAssignmentId: assignment.id,
-                entryType: "RESERVATION",
-                status: "POSTED",
-              },
-              select: {
-                id: true,
-              },
-            }, tx);
+        if (
+          typeof userId !== "string" ||
+          !userId.trim()
+        ) {
+          throw new Error(
+            "REVIEW_CREDIT_ACTOR_IDENTITY_INVALID",
+          );
+        }
 
-          if (!existingReservation) {
-            await createTruvernCreditLedgerEntry({
-              data: {
-                organizationId: vendor.organizationId,
-                reviewAssignmentId: assignment.id,
-                reviewRequestId: request.id,
-                vendorId: vendor.id,
-                entryType: "RESERVATION",
-                fundingSource: "PREPAID_CREDITS",
-                status: "POSTED",
-                availableDelta: -cost,
-                reservedDelta: cost,
-                consumedDelta: 0,
-                quantity: cost,
-                note: `Reserved ${cost} Truvern credit${cost === 1 ? "" : "s"} for expert review.`,
-                eventKey,
-                metadataJson: {
-                  source: "review_desk_assignment",
-                  vendorId: vendor.id,
-                  vendorName: vendor.name,
-                  requestId: request.id,
-                  assignmentId: assignment.id,
-                  managedReview: true,
-                  assignmentType: "TRUVERN",
-                  reviewerName: "Truvern Review Team",
-                  assignedReviewerName: "Truvern Review Team",
-                  assignedTo: "Truvern Review Team",
-                  opsRecipient: "fallback-org-notification",
-                },
-              },
-            }, tx);
-          }
+        const creditReservation = await reserveReviewCredits(
+          tx,
+          {
+            organizationId: vendor.organizationId,
+            assignmentId: assignment.id,
+            reviewRequestId: request.id,
+            vendorId: vendor.id,
+            actorUserId: userId,
+            cost: 1,
+            source: "review_desk_assignment",
+            metadata: {
+              vendorName: vendor.name,
+              requestId: request.id,
+              managedReview: true,
+              assignmentType: "TRUVERN",
+              reviewerName: "Truvern Review Team",
+              assignedReviewerName: "Truvern Review Team",
+              assignedTo: "Truvern Review Team",
+              opsRecipient: "fallback-org-notification",
+              entitlementReason: entitlement.reason,
+              legalAcknowledgement,
+            },
+          },
+        );
+
+        if (!creditReservation.ok) {
+          throw new ReviewDeskCreditRequiredError({
+            ok: false,
+            code: "TRUVERN_ACCESS_REQUIRED",
+            error: "Truvern Expert Review requires an available Truvern credit.",
+            requiredCredits: 1,
+            availableCredits: creditReservation.availableCredits,
+            reservedCredits: entitlement.reservedCredits,
+            consumedCredits: entitlement.consumedCredits,
+            eligiblePlan: entitlement.eligiblePlan,
+            fundingUrl: "/billing/credits",
+          });
+        }
+
+        if (creditReservation.reservedCredits !== 1) {
+          throw new Error(
+            "REVIEW_CREDIT_RESERVATION_RESULT_INVALID",
+          );
         }
 
         reservation = {
-          eventKey: shouldReserveCredits ? eventKey : null,
-          reservedCredits: shouldReserveCredits ? cost : 0,
+          eventKey: creditReservation.eventKey,
+          reservedCredits: creditReservation.reservedCredits,
           entitlementReason: entitlement.reason,
           eligiblePlan: entitlement.eligiblePlan,
         };
@@ -1039,19 +1144,26 @@ export async function POST(req: Request) {
           }
 
           if (!existingAssessment.reviewAssignmentId) {
-            await updateManyAssessment(
-          {
-            where: {
-              id: assessmentId,
-              organizationId: vendor.organizationId,
-              vendorId: vendor.id,
-            },
-            data: {
-              reviewAssignmentId: assignment.id,
-            },
-          },
-          tx,
-        );
+            const bindingResult = await updateManyAssessment(
+              {
+                where: {
+                  id: assessmentId,
+                  organizationId: vendor.organizationId,
+                  vendorId: vendor.id,
+                  reviewAssignmentId: null,
+                },
+                data: {
+                  reviewAssignmentId: assignment.id,
+                },
+              },
+              tx,
+            );
+
+            if (bindingResult.count !== 1) {
+              throw new Error(
+                "Failed to bind the existing assessment to its review assignment.",
+              );
+            }
           }
         } else {
           const existingAssessment =
@@ -1163,7 +1275,7 @@ export async function POST(req: Request) {
         }
 
         const existingFrameworkAssessment =
-          await tx.truvernFrameworkAssessment.findFirst({
+          await __dr9b_persistApiTruvernFrameworkAssessmentFindFirst({
             where: {
               reviewAssignmentId:
                 assignment.id,
@@ -1180,7 +1292,7 @@ export async function POST(req: Request) {
             orderBy: {
               id: "desc",
             },
-          });
+          }, tx);
 
         if (existingFrameworkAssessment?.id) {
           resolvedFrameworkAssessmentId =
@@ -1239,7 +1351,7 @@ export async function POST(req: Request) {
             );
           }
 
-          await tx.truvernAssessmentResponse.createMany({
+          await __dr9b_createTruvernAssessmentResponses({
             data:
               frameworkQuestions.map(
                 (question) => ({
@@ -1259,7 +1371,7 @@ export async function POST(req: Request) {
               ),
             skipDuplicates:
               true,
-          });
+          }, tx);
         }
 
         await updateReviewAssignment(
@@ -1297,11 +1409,14 @@ export async function POST(req: Request) {
           redirectUrl: `/vendors/${vendor.id}?managedReview=created&assignmentId=${assignment.id}#reviews`,
         },
       };
+    }, {
+      isolationLevel: "ReadCommitted",
     });
 
     if (
       result.status === 200 &&
-      result.body.mode === "truvern"
+      result.body.mode === "truvern" &&
+      result.body.alreadyExists !== true
     ) {
       try {
         const deliveryAssessmentId =
@@ -1405,6 +1520,21 @@ export async function POST(req: Request) {
 
     return json(result.status, result.body);
   } catch (error) {
+    if (error instanceof ReviewDeskCreditRequiredError) {
+      return json(402, error.responseBody);
+    }
+
+    const authorizationResponse =
+      governanceAuthErrorResponse(error);
+
+    if (authorizationResponse) {
+      authorizationResponse.headers.set(
+        "cache-control",
+        "no-store"
+      );
+      return authorizationResponse;
+    }
+
     console.error(
       "TRUVERN_ASSIGNMENT_CREATE_ERROR",
       error
@@ -1412,14 +1542,7 @@ export async function POST(req: Request) {
 
     return json(500, {
       ok: false,
-      error:
-        error instanceof Error
-          ? error.message
-          : "Failed to create review assignment",
-      detail:
-        error instanceof Error
-          ? error.stack
-          : null,
+      error: "Failed to create review assignment",
     });
   }
 }

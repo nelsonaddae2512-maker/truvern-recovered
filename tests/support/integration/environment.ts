@@ -5,8 +5,13 @@ const APPROVED_TEST_MARKERS = [
   "test",
   "testing",
   "integration",
-  "rs3",
-  "ci",
+] as const;
+
+const FORBIDDEN_DATABASE_MARKERS = [
+  "production",
+  "prod",
+  "live",
+  "primary",
 ] as const;
 
 const TEST_ENV_FILES = [
@@ -211,6 +216,21 @@ function assertDedicatedTestIdentity(
     );
   }
 
+  const identityName = [
+    identity.database,
+    identity.schema,
+  ].join(" ").toLowerCase();
+
+  if (
+    FORBIDDEN_DATABASE_MARKERS.some(
+      (marker) => identityName.includes(marker),
+    )
+  ) {
+    throw new Error(
+      "Integration execution refused: production-like database identity.",
+    );
+  }
+
   if (!hasApprovedTestMarker(identity)) {
     throw new Error(
       [
@@ -240,10 +260,12 @@ function assertNotOrdinaryDatabase(
     "DATABASE_URL",
   );
 
-  if (
-    databaseIdentityKey(testIdentity) ===
-    databaseIdentityKey(ordinaryIdentity)
-  ) {
+  const samePhysicalDatabase =
+    testIdentity.host === ordinaryIdentity.host &&
+    testIdentity.port === ordinaryIdentity.port &&
+    testIdentity.database === ordinaryIdentity.database;
+
+  if (samePhysicalDatabase) {
     throw new Error(
       [
         "Integration execution refused.",
@@ -266,7 +288,8 @@ function assertCompatibleDirectUrl(
   const samePhysicalDatabase =
     directIdentity.host === testIdentity.host &&
     directIdentity.port === testIdentity.port &&
-    directIdentity.database === testIdentity.database;
+    directIdentity.database === testIdentity.database &&
+    directIdentity.schema === testIdentity.schema;
 
   if (!samePhysicalDatabase) {
     throw new Error(
@@ -280,6 +303,53 @@ function assertCompatibleDirectUrl(
   assertDedicatedTestIdentity(directIdentity);
 }
 
+const ISOLATED_DATABASE = "truvern_isolated_test";
+const ISOLATED_HOST = "127.0.0.1";
+const ISOLATED_PORT = "55439";
+const ISOLATED_SCHEMA = "public";
+const ISOLATED_RUNNER = "truvern_isolated_runner";
+
+export function assertExactIsolatedUrl(
+  rawValue: string,
+  variableName: string,
+): void {
+  let parsed: URL;
+
+  try {
+    parsed = new URL(rawValue);
+  } catch {
+    throw new Error(
+      `${variableName} must be a valid isolated PostgreSQL URL.`,
+    );
+  }
+
+  const identity = parseDatabaseIdentity(
+    rawValue,
+    variableName,
+  );
+
+  const allowedParameters = new Set([
+    "schema",
+    "connect_timeout",
+  ]);
+
+  if (
+    identity.host !== ISOLATED_HOST ||
+    identity.port !== ISOLATED_PORT ||
+    identity.database !== ISOLATED_DATABASE ||
+    identity.schema !== ISOLATED_SCHEMA ||
+    decodeURIComponent(parsed.username) !== ISOLATED_RUNNER ||
+    !parsed.password ||
+    parsed.hash !== "" ||
+    [...parsed.searchParams.keys()].some(
+      (key) => !allowedParameters.has(key),
+    )
+  ) {
+    throw new Error(
+      `${variableName} does not match the approved isolated PostgreSQL endpoint.`,
+    );
+  }
+}
 export function configureIntegrationEnvironment():
   IntegrationEnvironment {
   loadIntegrationEnvironmentFiles();
@@ -307,6 +377,7 @@ export function configureIntegrationEnvironment():
   );
 
   assertDedicatedTestIdentity(identity);
+  assertExactIsolatedUrl(databaseUrl, "TEST_DATABASE_URL");
   assertNotOrdinaryDatabase(identity);
 
   const configuredDirectUrl = String(
@@ -320,6 +391,7 @@ export function configureIntegrationEnvironment():
     identity,
     directUrl,
   );
+  assertExactIsolatedUrl(directUrl, "TEST_DIRECT_URL");
 
   process.env.DATABASE_URL = databaseUrl;
   process.env.DIRECT_URL = directUrl;

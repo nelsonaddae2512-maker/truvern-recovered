@@ -1,4 +1,7 @@
 import prisma from "@/lib/prisma";
+import {
+  acquireOrganizationReviewCreditLock,
+} from "@/lib/repositories/review-credit-ledger-repository";
 
 export type OpsCreditGrantOrganizationRow = {
   id: number;
@@ -28,7 +31,14 @@ export async function insertOpsCreditGrant(input: {
   reason: string;
   eventKey: string;
 }) {
-  return prisma.$executeRaw`
+  return prisma.$transaction(
+    async (tx) => {
+      await acquireOrganizationReviewCreditLock(
+        tx,
+        input.organizationId,
+      );
+
+      return tx.$executeRaw`
     insert into "TruvernCreditLedgerEntry" (
       "organizationId",
       "entryType",
@@ -58,6 +68,9 @@ export async function insertOpsCreditGrant(input: {
       now()
     )
   `;
+    },
+    { isolationLevel: "ReadCommitted" },
+  );
 }
 
 export async function readOpsCreditBalance(

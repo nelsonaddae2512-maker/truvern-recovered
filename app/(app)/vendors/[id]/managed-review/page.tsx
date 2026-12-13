@@ -211,7 +211,7 @@ export default async function ManagedVendorReviewPage({ params }: Props) {
             </div>
 
             <SendToTruvernManagedReview
-              vendorId={vendor.id}
+              vendorId={vendor.id}
               templates={truvernReviewTemplates
                 .filter(
                   (template) =>

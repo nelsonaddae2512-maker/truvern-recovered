@@ -50,11 +50,14 @@ export async function createNotification(
   });
 }
 
-export async function createOrgNotification(input: Omit<CreateNotificationInput, "userId">) {
+export async function createOrgNotification(
+  input: Omit<CreateNotificationInput, "userId">,
+  client: Prisma.TransactionClient | typeof prisma = prisma,
+) {
   return createNotification({
     ...input,
     userId: null,
-  });
+  }, client);
 }
 
 

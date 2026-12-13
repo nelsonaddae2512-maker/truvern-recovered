@@ -1,3 +1,9 @@
+
+import { persistApiVendorContactFindFirst as __dr9b_persistApiVendorContactFindFirst } from "@/lib/repositories/api-persistence-extension-repository";
+import { persistApiVendorContactUpdateMany as __dr9b_persistApiVendorContactUpdateMany } from "@/lib/repositories/api-persistence-extension-repository";
+import { persistApiVendorContactUpdate as __dr9b_persistApiVendorContactUpdate } from "@/lib/repositories/api-persistence-extension-repository";
+import { updateVendor as __dr9b_updateVendor } from "@/lib/repositories/vendor-repository";
+import { persistApiVendorContactDelete as __dr9b_persistApiVendorContactDelete } from "@/lib/repositories/api-persistence-extension-repository";
 import { auth } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
 
@@ -186,7 +192,7 @@ export async function PATCH(
       await prisma.$transaction(
         async (tx) => {
           const contact =
-            await tx.vendorContact.findFirst({
+            await __dr9b_persistApiVendorContactFindFirst({
               where: {
                 id: contactId,
                 vendorId: vendor.id,
@@ -198,7 +204,7 @@ export async function PATCH(
                 email: true,
                 isPrimary: true,
               },
-            });
+            }, tx);
 
           if (!contact) {
             return {
@@ -207,26 +213,26 @@ export async function PATCH(
           }
 
           if (!contact.isPrimary) {
-            await tx.vendorContact.updateMany({
+            await __dr9b_persistApiVendorContactUpdateMany({
               where: {
                 vendorId: vendor.id,
               },
               data: {
                 isPrimary: false,
               },
-            });
+            }, tx);
 
-            await tx.vendorContact.update({
+            await __dr9b_persistApiVendorContactUpdate({
               where: {
                 id: contact.id,
               },
               data: {
                 isPrimary: true,
               },
-            });
+            }, tx);
           }
 
-          await tx.vendor.update({
+          await __dr9b_updateVendor({
             where: {
               id: vendor.id,
             },
@@ -235,7 +241,7 @@ export async function PATCH(
               contactTitle: contact.title || null,
               contactEmail: contact.email,
             },
-          });
+          }, tx);
 
           return {
             kind: "updated" as const,
@@ -357,7 +363,7 @@ export async function DELETE(
       await prisma.$transaction(
         async (tx) => {
           const contact =
-            await tx.vendorContact.findFirst({
+            await __dr9b_persistApiVendorContactFindFirst({
               where: {
                 id: contactId,
                 vendorId: vendor.id,
@@ -366,7 +372,7 @@ export async function DELETE(
                 id: true,
                 isPrimary: true,
               },
-            });
+            }, tx);
 
           if (!contact) {
             return {
@@ -380,11 +386,11 @@ export async function DELETE(
             };
           }
 
-          await tx.vendorContact.delete({
+          await __dr9b_persistApiVendorContactDelete({
             where: {
               id: contact.id,
             },
-          });
+          }, tx);
 
           return {
             kind: "deleted" as const,

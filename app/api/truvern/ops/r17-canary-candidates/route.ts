@@ -1,3 +1,9 @@
+
+import { findTruvernFrameworkAssessments as __dr9b_findTruvernFrameworkAssessments } from "@/lib/repositories/truvern-framework-assessment-repository";
+import { countTruvernAssessmentFindings as __dr9b_countTruvernAssessmentFindings } from "@/lib/repositories/truvern-assessment-finding-repository";
+import { countTruvernRemediationRequests as __dr9b_countTruvernRemediationRequests } from "@/lib/repositories/truvern-remediation-request-repository";
+import { countTruvernAssessmentAttestations as __dr9b_countTruvernAssessmentAttestations } from "@/lib/repositories/truvern-assessment-attestation-repository";
+import { persistApiTruvernAssessmentResponseCount as __dr9b_persistApiTruvernAssessmentResponseCount } from "@/lib/repositories/api-persistence-extension-repository";
 import { NextResponse } from "next/server";
 
 import { requireOpsAccess } from "@/lib/auth/truvern-governance";
@@ -24,7 +30,7 @@ export async function GET() {
       `;
 
     const assessments =
-      await prisma.truvernFrameworkAssessment.findMany({
+      await __dr9b_findTruvernFrameworkAssessments({
         where: {
           releasedAt: null,
         },
@@ -60,13 +66,13 @@ export async function GET() {
         ],
 
         take: 25,
-      });
+      }, prisma);
 
     const candidates = [];
 
     for (const assessment of assessments) {
       const unresolvedFindings =
-        await prisma.truvernAssessmentFinding.count({
+        await __dr9b_countTruvernAssessmentFindings({
           where: {
             assessmentId:
               assessment.id,
@@ -97,10 +103,10 @@ export async function GET() {
               },
             ],
           },
-        });
+        }, prisma);
 
       const unresolvedRemediation =
-        await prisma.truvernRemediationRequest.count({
+        await __dr9b_countTruvernRemediationRequests({
           where: {
             finding: {
               assessmentId:
@@ -116,10 +122,10 @@ export async function GET() {
               ],
             },
           },
-        });
+        }, prisma);
 
       const unresolvedAttestations =
-        await prisma.truvernAssessmentAttestation.count({
+        await __dr9b_countTruvernAssessmentAttestations({
           where: {
             assessmentId:
               assessment.id,
@@ -132,31 +138,31 @@ export async function GET() {
               ],
             },
           },
-        });
+        }, prisma);
 
       const responseCount =
-        await prisma.truvernAssessmentResponse.count({
+        await __dr9b_persistApiTruvernAssessmentResponseCount({
           where: {
             assessmentId:
               assessment.id,
           },
-        });
+        }, prisma);
 
       const findingCount =
-        await prisma.truvernAssessmentFinding.count({
+        await __dr9b_countTruvernAssessmentFindings({
           where: {
             assessmentId:
               assessment.id,
           },
-        });
+        }, prisma);
 
       const attestationCount =
-        await prisma.truvernAssessmentAttestation.count({
+        await __dr9b_countTruvernAssessmentAttestations({
           where: {
             assessmentId:
               assessment.id,
           },
-        });
+        }, prisma);
 
       const gateClean =
         unresolvedFindings === 0 &&

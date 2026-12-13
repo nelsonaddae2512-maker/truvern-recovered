@@ -1,3 +1,4 @@
+import { assertVerifiedIntegrationClient } from "./database";
 import { afterEach } from "vitest";
 import {
   disconnectIntegrationDatabase,
@@ -189,6 +190,7 @@ export async function cleanupIntegrationFixtures(
       };
     }
 
+    assertVerifiedIntegrationClient();
     const prisma = getIntegrationPrisma();
 
     /*

@@ -1,16 +1,16 @@
 import { randomBytes } from "crypto";
 import { NextResponse } from "next/server";
 import { governanceAuthErrorResponse, governanceForbidden } from "@/lib/auth/governance-auth-errors";
-import { AssessmentStatus } from "@prisma/client";
-import prisma from "@/lib/prisma";
+
+
 import { requireDbOrganization } from "@/lib/org-db";
 import {
   getGovernanceActor,
   requireGovernanceCapability,
 } from "@/lib/auth/truvern-governance";
 import { findFirstAssessment, updateAssessment } from "@/lib/repositories/assessment-repository";
-import { updateManyAssessmentRuns } from "@/lib/repositories/assessment-run-repository";
-import { cancelLatestReviewResponsesForVendor } from "@/lib/repositories/portal-controls-repository";
+
+import { cancelAssessment } from "@/lib/services/assessment-cancellation-service";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -105,47 +105,17 @@ export async function POST(request: Request, { params }: Props) {
     }
 
     if (action === "cancel") {
-      const updated = await prisma.$transaction(async (tx) => {
-        const nextAssessment = await updateAssessment({
-          where: { id: assessment.id },
-          data: {
-            token: null,
-            status: AssessmentStatus.ARCHIVED,
-          },
-          select: {
-            id: true,
-            status: true,
-            token: true,
-            vendorId: true,
-          },
-        }, tx);
-
-        await updateManyAssessmentRuns({
-          where: {
-            vendorId: nextAssessment.vendorId,
-            status: {
-              in: [
-                AssessmentStatus.DRAFT,
-                AssessmentStatus.LAUNCHED,
-                AssessmentStatus.IN_PROGRESS,
-                AssessmentStatus.REVIEW_READY,
-                AssessmentStatus.UNDER_REVIEW,
-              ],
-            },
-          },
-          data: {
-            status: AssessmentStatus.ARCHIVED,
-          },
-        }, tx);        await cancelLatestReviewResponsesForVendor(
-          nextAssessment.vendorId,
-          tx,
-        );
-return nextAssessment;
+      const result = await cancelAssessment({
+        assessmentId: assessment.id,
+        authorizedOrganizationId: org.id,
+        actorUserId: actor.userId,
       });
 
-      return NextResponse.json({ ok: true, action, assessment: updated });
+      return NextResponse.json(
+        result.body,
+        { status: result.status },
+      );
     }
-
     if (action === "regenerate") {
       const updated = await updateAssessment({
         where: { id: assessment.id },

@@ -1,4 +1,7 @@
-﻿import { NextResponse } from "next/server";
+﻿
+import { persistApiTruvernFrameworkAssessmentFindFirst as __dr9b_persistApiTruvernFrameworkAssessmentFindFirst } from "@/lib/repositories/api-persistence-extension-repository";
+import { countTruvernRemediationRequests as __dr9b_countTruvernRemediationRequests } from "@/lib/repositories/truvern-remediation-request-repository";
+import { NextResponse } from "next/server";
 
 import prisma from "@/lib/prisma";
 import { requireOpsAccess } from "@/lib/auth/truvern-governance";
@@ -22,7 +25,7 @@ export async function GET() {
 
   try {
     const assessment =
-      await prisma.truvernFrameworkAssessment.findFirst({
+      await __dr9b_persistApiTruvernFrameworkAssessmentFindFirst({
         where: {
           title: CANARY_TITLE,
           organizationId: null,
@@ -107,7 +110,7 @@ export async function GET() {
             },
           },
         },
-      });
+      }, prisma);
 
     if (!assessment) {
       return NextResponse.json(
@@ -125,14 +128,14 @@ export async function GET() {
     }
 
     const remediationCount =
-      await prisma.truvernRemediationRequest.count({
+      await __dr9b_countTruvernRemediationRequests({
         where: {
           finding: {
             assessmentId:
               assessment.id,
           },
         },
-      });
+      }, prisma);
 
     const responseCount =
       assessment.responses.length;

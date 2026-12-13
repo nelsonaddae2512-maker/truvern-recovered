@@ -1,9 +1,6 @@
-import { auth } from "@clerk/nextjs/server";
+import { getStrictCustomerOrganizationActor } from "@/lib/auth/strict-customer-organization-actor";
 import { NextResponse } from "next/server";
-import {
-  getCurrentOrgPlanTier,
-} from "@/lib/billing/plan-access";
-import { requireDbOrganization } from "@/lib/org-db";
+import { auth } from "@clerk/nextjs/server";
 import {
   launchAssessment,
 } from "@/lib/services/assessment-launch-service";
@@ -11,54 +8,6 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
-
-async function requireApiAuth() {
-  const { userId } = await auth();
-
-  if (!userId) {
-    return {
-      ok: false as const,
-      response: NextResponse.json(
-        {
-          ok: false,
-          error: "Unauthorized",
-        },
-        {
-          status: 401,
-          headers: {
-            "cache-control": "no-store",
-          },
-        },
-      ),
-    };
-  }
-
-  try {
-    const org = await requireDbOrganization();
-
-    return {
-      ok: true as const,
-      userId,
-      org,
-    };
-  } catch {
-    return {
-      ok: false as const,
-      response: NextResponse.json(
-        {
-          ok: false,
-          error: "Organization required",
-        },
-        {
-          status: 403,
-          headers: {
-            "cache-control": "no-store",
-          },
-        },
-      ),
-    };
-  }
-}
 
 type Params = {
   params:
@@ -71,8 +20,8 @@ function parseId(value: unknown): number | null {
     String(value ?? "").trim(),
   );
 
-  return Number.isFinite(parsed) && parsed > 0
-    ? Math.floor(parsed)
+  return Number.isSafeInteger(parsed) && parsed > 0
+    ? parsed
     : null;
 }
 
@@ -95,10 +44,26 @@ export async function POST(
   req: Request,
   { params }: Params,
 ) {
-  const gate = await requireApiAuth();
+  const session = await auth();
 
-  if (!gate.ok) {
-    return gate.response;
+  if (!session.userId) {
+    return NextResponse.json(
+      { ok: false, error: "Unauthorized" },
+      { status: 401, headers: { "cache-control": "no-store" } },
+    );
+  }
+
+  const actor = await getStrictCustomerOrganizationActor();
+
+  if (
+    !actor ||
+    actor.userId !== session.userId ||
+    !["OWNER", "ADMIN", "ANALYST"].includes(actor.role)
+  ) {
+    return NextResponse.json(
+      { ok: false, error: "Launch not authorized." },
+      { status: 403, headers: { "cache-control": "no-store" } },
+    );
   }
 
   const resolvedParams = await params;
@@ -116,8 +81,21 @@ export async function POST(
     );
   }
 
-  const body =
-    await req.json().catch(() => ({}));
+  const parsedBody: unknown =
+    await req.json().catch(() => null);
+
+  if (
+    !parsedBody ||
+    typeof parsedBody !== "object" ||
+    Array.isArray(parsedBody)
+  ) {
+    return NextResponse.json(
+      { ok: false, error: "Invalid request body." },
+      { status: 400, headers: { "cache-control": "no-store" } },
+    );
+  }
+
+  const body = parsedBody as Record<string, unknown>;
 
   const templateId = parseId(body.templateId);
   const title =
@@ -137,13 +115,10 @@ export async function POST(
     );
   }
 
-  const currentPlanTier =
-    await getCurrentOrgPlanTier();
-
   const result = await launchAssessment({
     vendorId,
     templateId,
-    currentPlanTier,
+    authorization: { kind: "CUSTOMER", actor },
     title,
     dueAt,
   });

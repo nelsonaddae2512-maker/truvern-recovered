@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import prisma from "@/lib/prisma";
-import { requireDbOrganization } from "@/lib/org-db";
+import { getStrictCustomerOrganizationActor } from "@/lib/auth/strict-customer-organization-actor";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -51,18 +51,20 @@ async function createTemplate(formData: FormData) {
     throw new Error("Template name is required.");
   }
 
-  const org = await requireDbOrganization();
-
-  if ("_needsOrgSelection" in org) {
-    redirect("/dashboard");
+  const actor = await getStrictCustomerOrganizationActor();
+  if (!actor || !["OWNER", "ADMIN", "ANALYST"].includes(actor.role)) {
+    throw new Error("Not authorized to create assessment templates.");
   }
 
-  const organizationId = org.id;
+  const organizationId = actor.organizationId;
   const code = `${slugify(name) || "template"}-${Date.now()}`;
 
   const created = await prisma.assessmentTemplate.create({
     data: {
       organizationId,
+      creatorUserId: actor.dbUserId,
+      source: "CUSTOM",
+      isSystem: false,
       name,
       description: description || null,
       category: category || "Custom",

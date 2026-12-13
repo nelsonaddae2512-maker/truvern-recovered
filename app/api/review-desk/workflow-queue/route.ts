@@ -1,3 +1,5 @@
+
+import { persistApiReviewAssignmentFindMany as __dr9b_persistApiReviewAssignmentFindMany } from "@/lib/repositories/api-persistence-extension-repository";
 import { NextResponse } from "next/server";
 import type { Prisma } from "@prisma/client";
 import { requireReviewerAccess } from "@/lib/auth/truvern-governance";
@@ -20,7 +22,7 @@ async function queueScopeForActor(
   }
 
   if (actor.role === "TRUVERN_REVIEWER") {
-    const assignments = await prisma.reviewAssignment.findMany({
+    const assignments = await __dr9b_persistApiReviewAssignmentFindMany({
       where: {
         assignmentType: "TRUVERN",
         reviewerUserId: actor.userId,
@@ -28,7 +30,7 @@ async function queueScopeForActor(
       select: {
         id: true,
       },
-    });
+    }, prisma);
 
     return {
       reviewAssignmentId: {

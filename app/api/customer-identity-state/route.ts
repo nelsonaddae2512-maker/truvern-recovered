@@ -1,3 +1,7 @@
+
+import { persistApiUserFindUnique as __dr9b_persistApiUserFindUnique } from "@/lib/repositories/api-persistence-extension-repository";
+import { persistApiUserFindMany as __dr9b_persistApiUserFindMany } from "@/lib/repositories/api-persistence-extension-repository";
+import { persistApiOrganizationFindFirst as __dr9b_persistApiOrganizationFindFirst } from "@/lib/repositories/api-persistence-extension-repository";
 import crypto from "node:crypto";
 
 import {
@@ -78,7 +82,7 @@ export async function GET() {
     );
 
   const directUser =
-    await prisma.user.findUnique({
+    await __dr9b_persistApiUserFindUnique({
       where: {
         clerkId: clerkUserId,
       },
@@ -96,11 +100,11 @@ export async function GET() {
           },
         },
       },
-    });
+    }, prisma);
 
   const emailUsers =
     email
-      ? await prisma.user.findMany({
+      ? await __dr9b_persistApiUserFindMany({
           where: {
             email: {
               equals: email,
@@ -125,12 +129,12 @@ export async function GET() {
             id: "asc",
           },
           take: 5,
-        })
+        }, prisma)
       : [];
 
   const selectedOrganization =
     selectedClerkOrgId
-      ? await prisma.organization.findFirst({
+      ? await __dr9b_persistApiOrganizationFindFirst({
           where: {
             clerkOrgId: selectedClerkOrgId,
           },
@@ -138,7 +142,7 @@ export async function GET() {
             id: true,
             clerkOrgId: true,
           },
-        })
+        }, prisma)
       : null;
 
   const resolvedUser =

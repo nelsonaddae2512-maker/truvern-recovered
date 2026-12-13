@@ -731,7 +731,7 @@ doc.fontSize(9).fillColor("#64748b").text(
   { align: "center" },
 );
 
-const verifyUrl = `${process.env.NEXT_PUBLIC_APP_URL || "https://www.truvern.com"}/api/governance/verify/${assignmentId}`;
+const verifyUrl = `${(process.env.VERCEL_ENV === "preview" ? (() => { const origin = process.env.NEXT_PUBLIC_APP_URL; if (origin !== "https://truvern-preview-validation.vercel.app") { throw new Error("TRUVERN_PREVIEW_ORIGIN_REJECTED"); } return origin; })() : (process.env.NEXT_PUBLIC_APP_URL || "https://www.truvern.com"))}/api/governance/verify/${assignmentId}`;
 
 const qrDataUrl = await QRCode.toDataURL(verifyUrl, {
   margin: 1,

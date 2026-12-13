@@ -1,5 +1,14 @@
 import crypto from "node:crypto";
 import prisma from "@/lib/prisma";
+import { resolveOrganizationPlanTier } from "@/lib/billing/organization-plan";
+import { canAccessTier } from "@/lib/billing/plan-access";
+import {
+  canLaunchGovernanceTemplate,
+  governanceTemplateGateMessage,
+} from "@/lib/governance/template-access";
+import type { CustomerOrganizationActor } from "@/lib/auth/customer-organization-access";
+import { getStrictCustomerOrganizationActor } from "@/lib/auth/strict-customer-organization-actor";
+import { isTruvernOperator } from "@/lib/truvern-ops-access";
 import {
   insertAssessmentLaunchRun,
   readAssessmentLaunchTemplate,
@@ -11,15 +20,23 @@ export type AssessmentLaunchPlanTier =
   | "ENTERPRISE"
   | string;
 
+export type LaunchAuthorization =
+  | {
+      kind: "CUSTOMER";
+      actor: CustomerOrganizationActor;
+    }
+  | {
+      kind: "CONTROLLED_OPS_CANARY";
+    };
 export type LaunchAssessmentInput = {
   vendorId: number;
   templateId: number;
-  currentPlanTier: AssessmentLaunchPlanTier;
+  currentPlanTier?: AssessmentLaunchPlanTier;
+  authorization: LaunchAuthorization;
   title?: string | null;
   dueAt?: Date | null;
   vendorEmailOverride?: string | null;
   vendorContactNameOverride?: string | null;
-  allowFreeTruvernReviewForControlledOpsCanary?: boolean;
 };
 
 export type LaunchAssessmentSuccess = {
@@ -81,7 +98,7 @@ export async function launchAssessment(
   input: LaunchAssessmentInput,
 ): Promise<LaunchAssessmentResult> {
   if (
-    !Number.isInteger(input.vendorId) ||
+    !Number.isSafeInteger(input.vendorId) ||
     input.vendorId <= 0
   ) {
     return {
@@ -92,7 +109,7 @@ export async function launchAssessment(
   }
 
   if (
-    !Number.isInteger(input.templateId) ||
+    !Number.isSafeInteger(input.templateId) ||
     input.templateId <= 0
   ) {
     return {
@@ -102,9 +119,63 @@ export async function launchAssessment(
     };
   }
 
-  const vendor = await prisma.vendor.findUnique({
+  const context = input.authorization;
+
+  if (!context || typeof context !== "object") {
+    return { ok: false, status: 403, error: "Launch authorization required." };
+  }
+
+  let authorizedOrganizationId: number;
+  let effectivePlanTier: "FREE" | "PRO" | "ENTERPRISE";
+
+  if (context.kind === "CUSTOMER") {
+    const verified = await getStrictCustomerOrganizationActor();
+    const claimed = context.actor;
+
+    if (
+      !verified ||
+      !claimed ||
+      verified.userId !== claimed.userId ||
+      verified.dbUserId !== claimed.dbUserId ||
+      verified.organizationId !== claimed.organizationId ||
+      verified.role !== claimed.role ||
+      !["OWNER", "ADMIN", "ANALYST"].includes(verified.role)
+    ) {
+      return { ok: false, status: 403, error: "Launch not authorized." };
+    }
+
+    if (
+      input.vendorEmailOverride !== undefined ||
+      input.vendorContactNameOverride !== undefined
+    ) {
+      return { ok: false, status: 403, error: "Customer overrides not authorized." };
+    }
+
+    authorizedOrganizationId = verified.organizationId;
+
+    effectivePlanTier = await resolveOrganizationPlanTier(
+      authorizedOrganizationId,
+    );
+  } else if (context.kind === "CONTROLLED_OPS_CANARY") {
+    if (
+      !(await isTruvernOperator()) ||
+      input.vendorId !== 1 ||
+      input.templateId !== 5 ||
+      String(input.currentPlanTier).toUpperCase() !== "FREE"
+    ) {
+      return { ok: false, status: 403, error: "Controlled Ops launch not authorized." };
+    }
+
+    authorizedOrganizationId = 7;
+    effectivePlanTier = "FREE";
+  } else {
+    return { ok: false, status: 403, error: "Invalid launch authorization." };
+  }
+  const vendor = await prisma.vendor.findFirst({
     where: {
       id: input.vendorId,
+      organizationId: authorizedOrganizationId,
+      deletedAt: null,
     },
     select: {
       id: true,
@@ -128,28 +199,109 @@ export async function launchAssessment(
 
   const template = templateRows[0] ?? null;
 
-  if (
-    String(input.currentPlanTier).toUpperCase() ===
-      "FREE" &&
-    template?.name ===
-      "Truvern NIST 800-53 Governance Review" &&
-    input.allowFreeTruvernReviewForControlledOpsCanary !==
-      true
-  ) {
-    return {
-      ok: false,
-      status: 403,
-      error:
-        "This assessment requires a Pro or Enterprise membership. Free users may preview it but cannot launch it.",
-    };
-  }
-
   if (!template || !template.isActive) {
     return {
       ok: false,
       status: 404,
       error: "Template not found or inactive.",
     };
+  }
+
+  if (context.kind === "CUSTOMER") {
+    const customTemplate =
+      template.source === "CUSTOM" &&
+      template.isSystem === false;
+
+    const systemTemplate =
+      template.source === "SYSTEM" &&
+      template.isSystem === true;
+
+    if (!customTemplate && !systemTemplate) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Template classification not authorized.",
+      };
+    }
+
+    if (customTemplate) {
+      if (
+        !Number.isSafeInteger(template.creatorUserId) ||
+        template.creatorUserId !== context.actor.dbUserId ||
+        !Number.isSafeInteger(template.organizationId) ||
+        Number(template.organizationId) <= 0 ||
+        typeof template.sourceClerkOrganizationId !== "string" ||
+        template.sourceClerkOrganizationId.trim().length === 0
+      ) {
+        return {
+          ok: false,
+          status: 403,
+          error: "Template not authorized.",
+        };
+      }
+    }
+
+    if (
+      effectivePlanTier !== "FREE" &&
+      effectivePlanTier !== "PRO" &&
+      effectivePlanTier !== "ENTERPRISE"
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Organization plan not authorized.",
+      };
+    }
+
+    if (
+      template.accessTier !== null &&
+      template.accessTier !== "FREE" &&
+      template.accessTier !== "PRO" &&
+      template.accessTier !== "ENTERPRISE"
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Template access tier not authorized.",
+      };
+    }
+
+    if (
+      !canLaunchGovernanceTemplate(
+        template,
+        effectivePlanTier,
+      )
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        error: governanceTemplateGateMessage(),
+      };
+    }
+
+    if (
+      !canAccessTier(
+        effectivePlanTier,
+        template.accessTier,
+      )
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Membership upgrade required.",
+      };
+    }
+  } else {
+    if (
+      template.source !== "SYSTEM" ||
+      template.isSystem !== true
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Controlled template not authorized.",
+      };
+    }
   }
 
   const now = new Date();
@@ -190,6 +342,9 @@ export async function launchAssessment(
       await prisma.assessmentRun.findFirst({
         where: {
           assessmentId: existingAssessment.id,
+          organizationId: vendor.organizationId,
+          vendorId: vendor.id,
+          templateId: template.id,
         },
         orderBy: {
           id: "desc",

@@ -1,3 +1,5 @@
+
+import { findFirstAssessment as __dr9b_findFirstAssessment } from "@/lib/repositories/assessment-repository";
 import { NextResponse } from "next/server";
 import prisma from "@/lib/prisma";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -58,6 +60,16 @@ function buildVendorEvidenceKey(input: {
 }
 
 export async function POST(request: Request) {
+  if (process.env.VERCEL_ENV === "preview") {
+    return NextResponse.json(
+      {
+        ok: false,
+        error: "TRUVERN_PREVIEW_VENDOR_UPLOAD_DISABLED",
+      },
+      { status: 503 },
+    );
+  }
+
   try {
     const form = await request.formData();
 
@@ -86,7 +98,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ ok: false, error: "Evidence file is required." }, { status: 400 });
     }
 
-    const assessment = await prisma.assessment.findFirst({
+    const assessment = await __dr9b_findFirstAssessment({
       where: {
         token,
       },
@@ -95,7 +107,7 @@ export async function POST(request: Request) {
         vendorId: true,
         organizationId: true,
       },
-    });
+    }, prisma);
 
     if (
       !assessment ||

@@ -1,6 +1,7 @@
-﻿import Link from "next/link";
+import Link from "next/link";
 import { notFound } from "next/navigation";
 import prisma from "@/lib/prisma";
+import { getStrictCustomerOrganizationActor } from "@/lib/auth/strict-customer-organization-actor";
 import SendVendorAssessmentLink from "@/components/assessments/send-vendor-assessment-link.client";
 import CopyVendorAssessmentLinkButton from "@/components/assessments/copy-vendor-assessment-link-button.client";
 import AssessmentPortalControls from "@/components/assessments/assessment-portal-controls.client";
@@ -24,8 +25,20 @@ export default async function AssessmentLaunchPage({ params }: Props) {
 
   if (!assessmentId) return notFound();
 
-  const assessment = await prisma.assessment.findUnique({
-    where: { id: assessmentId },
+  const actor = await getStrictCustomerOrganizationActor();
+
+  if (
+    !actor ||
+    !["OWNER", "ADMIN", "ANALYST"].includes(actor.role)
+  ) {
+    return notFound();
+  }
+
+  const assessment = await prisma.assessment.findFirst({
+    where: {
+      id: assessmentId,
+      organizationId: actor.organizationId,
+    },
     select: {
       id: true,
       title: true,

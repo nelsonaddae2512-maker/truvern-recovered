@@ -2,6 +2,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import prisma from "@/lib/prisma";
 import ReviewAssignmentWorkspace from "@/components/review-desk/review-assignment-workspace.client";
+import { readWorkspaceReservationIdentity } from "@/lib/services/review-workspace-reservation-identity";
 import { resolveOrganizationPlanTier } from "@/lib/billing/organization-plan";
 import ManagedReviewAssessmentLauncher from "@/components/managed-reviews/managed-review-assessment-launcher.client";
 import { isTruvernOperator } from "@/lib/truvern-ops-access";
@@ -349,7 +350,7 @@ export default async function ReviewEngagementPage({ params }: Props) {
 
   const governanceMemoryRows = await readVendorGovernanceMemory(vendorId);
 
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
+  const appUrl = (process.env.VERCEL_ENV === "preview" ? (() => { const origin = process.env.NEXT_PUBLIC_APP_URL; if (origin !== "https://truvern-preview-validation.vercel.app") { throw new Error("TRUVERN_PREVIEW_ORIGIN_REJECTED"); } return origin; })() : (process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000"));
   const latestVendorUrl =
     latestManagedAssessment?.vendorToken
       ? `${appUrl}/vendor-framework-assessment/${latestManagedAssessment.vendorToken}`
@@ -470,6 +471,20 @@ export default async function ReviewEngagementPage({ params }: Props) {
           ) : null}
 
           <ReviewAssignmentWorkspace
+                expectedReservationEventKey={
+                  await readWorkspaceReservationIdentity({
+                    assignmentId: Number(assignment.id),
+                    organizationId: Number(assignment.organizationId),
+                    vendorId: Number(assignment.vendorId),
+                    reviewRequestId:
+                      assignment.reviewRequestId == null
+                        ? null
+                        : Number(assignment.reviewRequestId),
+                    assignmentType: String(assignment.assignmentType ?? ""),
+                    status: String(assignment.status ?? ""),
+                    updatedAt: assignment.updatedAt ?? null,
+                  })
+                }
             canManageTruvernReview={canManageTruvernReview}
             planTier={effectivePlanTier}
             vendor={{

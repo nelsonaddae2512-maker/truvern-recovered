@@ -144,6 +144,7 @@ enum VendorContactRole {
  */
 
 model Organization {
+  autoPurchaseConsents TruvernAutoPurchaseConsent[]
   planOverrides OrganizationPlanOverride[]
   clerkOrgId    String?                    @unique
   id            Int                        @id @default(autoincrement())
@@ -231,6 +232,7 @@ model User {
   uploadedEvidence Evidence[]
   createdIssues    Issue[]         @relation("IssueCreatedBy")
   assignedIssues   Issue[]         @relation("IssueAssignedTo")
+  createdAssessmentTemplates AssessmentTemplate[] @relation("AssessmentTemplateCreator")
 }
 
 model OrgMembership {
@@ -585,6 +587,7 @@ enum TemplateSource {
 model AssessmentTemplate {
   id             Int     @id @default(autoincrement())
   organizationId Int?
+  creatorUserId  Int?
   name           String
   description    String?
   standard       String?
@@ -603,9 +606,12 @@ model AssessmentTemplate {
   updatedAt DateTime @updatedAt
 
   organization Organization?        @relation(fields: [organizationId], references: [id])
+  creator User? @relation("AssessmentTemplateCreator", fields: [creatorUserId], references: [id], onDelete: SetNull)
   sections     AssessmentSection[]
   questions    AssessmentQuestion[]
   assessments  Assessment[]
+
+  @@index([creatorUserId])
 
   catalogKey String?
   origin     String? @default("CUSTOM")
@@ -2045,4 +2051,45 @@ model GovernanceDailyAnchor {
   @@index([generatedAt(sort: Desc)])
   @@index([publicKeyId])
   @@index([merkleRoot])
+}
+
+// CHECK constraints and conditional indexes are defined in migration
+// 20261211000000_truvern_auto_purchase. Prisma does not model them.
+model TruvernAutoPurchaseConsent {
+  consentId              String   @id @db.Uuid
+  organizationId         Int
+  authorizedByUserId      String   @db.VarChar(512)
+  policyVersion          String
+  packKey                String
+  credits                Int
+  amountMinor            Int
+  currency               String
+  threshold              Int
+  paymentMethodReference String   @db.VarChar(128)
+  enabled                Boolean
+  active                 Boolean  @default(true)
+  createdAt              DateTime @default(now()) @db.Timestamptz(6)
+  revokedAt              DateTime? @db.Timestamptz(6)
+  revokedByUserId         String?  @db.VarChar(512)
+  stripeSetupSessionId   String?  @unique @db.VarChar(255)
+  lastWorkerCheckAt      DateTime? @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  claims       TruvernAutoPurchaseClaim[]
+
+  @@unique([organizationId, consentId])
+}
+
+model TruvernAutoPurchaseClaim {
+  claimId              String   @id @db.Uuid
+  organizationId       Int
+  consentId            String   @db.Uuid
+  idempotencyKey       String   @unique
+  availableCredits     Int
+  status               String   @default("CLAIMED")
+  paidPaymentReference String?  @unique @db.VarChar(128)
+  createdAt            DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt            DateTime @default(now()) @db.Timestamptz(6)
+
+  consent TruvernAutoPurchaseConsent @relation(fields: [organizationId, consentId], references: [organizationId, consentId], onDelete: NoAction, onUpdate: NoAction)
 }

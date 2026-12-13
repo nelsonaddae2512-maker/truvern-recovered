@@ -1,4 +1,8 @@
-﻿import { NextResponse } from "next/server";
+﻿
+import { findTruvernFrameworkAssessment as __dr9b_findTruvernFrameworkAssessment } from "@/lib/repositories/truvern-framework-assessment-repository";
+import { countTruvernRemediationRequests as __dr9b_countTruvernRemediationRequests } from "@/lib/repositories/truvern-remediation-request-repository";
+import { persistApiAuditLogFindMany as __dr9b_persistApiAuditLogFindMany } from "@/lib/repositories/api-persistence-extension-repository";
+import { NextResponse } from "next/server";
 
 import prisma from "@/lib/prisma";
 import { governanceAuthErrorResponse } from "@/lib/auth/governance-auth-errors";
@@ -21,7 +25,7 @@ export async function GET() {
     await requireOpsAccess();
 
     const assessment =
-      await prisma.truvernFrameworkAssessment.findUnique({
+      await __dr9b_findTruvernFrameworkAssessment({
         where: {
           id: CANARY_ID,
         },
@@ -55,7 +59,7 @@ export async function GET() {
             },
           },
         },
-      });
+      }, prisma);
 
     if (!assessment) {
       return NextResponse.json(
@@ -95,16 +99,16 @@ export async function GET() {
     }
 
     const remediationCount =
-      await prisma.truvernRemediationRequest.count({
+      await __dr9b_countTruvernRemediationRequests({
         where: {
           finding: {
             assessmentId: CANARY_ID,
           },
         },
-      });
+      }, prisma);
 
     const findingsAudits =
-      await prisma.auditLog.findMany({
+      await __dr9b_persistApiAuditLogFindMany({
         where: {
           entityType:
             "TruvernFrameworkAssessment",
@@ -122,10 +126,10 @@ export async function GET() {
         orderBy: {
           createdAt: "desc",
         },
-      });
+      }, prisma);
 
     const releaseAudits =
-      await prisma.auditLog.findMany({
+      await __dr9b_persistApiAuditLogFindMany({
         where: {
           entityType:
             "TruvernFrameworkAssessment",
@@ -143,7 +147,7 @@ export async function GET() {
           action: true,
           createdAt: true,
         },
-      });
+      }, prisma);
 
     const stateCertified =
       assessment.status === "READY_FOR_RELEASE" &&

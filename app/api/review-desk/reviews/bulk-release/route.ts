@@ -3,237 +3,139 @@ import { auth } from "@clerk/nextjs/server";
 import prisma from "@/lib/prisma";
 import { logActivityEvent } from "@/lib/activity-log";
 import { readGovernanceReleaseGateCounts } from "@/lib/repositories/governance-release-gate-repository";
+import { requireGovernanceCapability, requireReviewerAccess } from "@/lib/auth/truvern-governance";
 import {
-  requireGovernanceCapability,
-  requireReviewerAccess,
-} from "@/lib/auth/truvern-governance";
+  isCancelledReviewState,
+  lockReviewReleaseLifecycle,
+  readReleaseRequestState,
+} from "@/lib/services/release/review-release-lifecycle";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-type LatestOutcomeRow = {
-  assignmentId: number;
-  assignmentStatus: string | null;
-  organizationId: number | null;
-  vendorId: number | null;
-  vendorName: string | null;
-  responseId: number | null;
-  responses: unknown;
-};
-
-function safeIds(value: unknown) {
-  if (!Array.isArray(value)) return [];
-
-  return Array.from(
-    new Set(
-      value
-        .map((item) => Number(item))
-        .filter((item) => Number.isFinite(item) && item > 0)
-        .map((item) => Math.floor(item)),
-    ),
-  ).slice(0, 100);
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function upper(value: unknown) {
+function upper(value: unknown): string {
   return typeof value === "string" ? value.trim().toUpperCase() : "";
+}
+
+function assignmentIds(input: unknown): number[] {
+  if (!Array.isArray(input)) return [];
+  const ids = new Set<number>();
+  for (const value of input) {
+    const id = typeof value === "string" && /^[0-9]+$/.test(value.trim())
+      ? Number(value.trim())
+      : value;
+    if (typeof id === "number" && Number.isInteger(id) && id > 0 && id <= 2147483647) {
+      ids.add(id);
+      if (ids.size === 100) break;
+    }
+  }
+  return [...ids];
 }
 
 export async function POST(req: Request) {
   const { userId } = await auth();
-
-  if (!userId) {
-    return NextResponse.json(
-      { ok: false, error: "Unauthorized" },
-      { status: 401 },
-    );
-  }
+  if (!userId) return NextResponse.json({ ok: false, error: "Unauthorized" }, { status: 401 });
 
   let actor;
-
   try {
     actor = await requireReviewerAccess();
     requireGovernanceCapability(actor, "report.release");
+    if (actor.userId !== userId) throw new Error("Release authority changed");
   } catch {
-    return NextResponse.json(
-      { ok: false, error: "Release authority required" },
-      { status: 403 },
-    );
+    return NextResponse.json({ ok: false, error: "Release authority required" }, { status: 403 });
   }
 
-  const body = await req.json().catch(() => null);
-  const assignmentIds = safeIds(body?.assignmentIds);
-
-  if (!assignmentIds.length) {
-    return NextResponse.json(
-      { ok: false, error: "No review assignments selected." },
-      { status: 400 },
-    );
+  const ids = assignmentIds((await req.json().catch(() => null))?.assignmentIds);
+  if (!ids.length) {
+    return NextResponse.json({ ok: false, error: "No review assignments selected." }, { status: 400 });
   }
+  const candidates = await prisma.reviewAssignment.findMany({
+    where: {
+      id: { in: ids },
+      ...(actor.role === "OPS" ? {} : { organizationId: actor.organizationId ?? -1 }),
+    },
+    select: { id: true, organizationId: true },
+    orderBy: { id: "asc" },
+  });
 
-  const latestRows = await prisma.$queryRaw<LatestOutcomeRow[]>`
-    select
-      ra.id::int as "assignmentId",
-      ra.status::text as "assignmentStatus",
-      ra."organizationId"::int as "organizationId",
-      rr."vendorId"::int as "vendorId",
-      v.name::text as "vendorName",
-      latest.id::int as "responseId",
-      latest.responses as "responses"
-    from "ReviewAssignment" ra
-    left join "ReviewRequest" rr on rr.id = ra."reviewRequestId"
-    left join "Vendor" v on v.id = rr."vendorId"
-    left join lateral (
-      select resp.id, resp.responses
-      from "ReviewResponse" resp
-      where resp."reviewAssignmentId" = ra.id
-      order by resp."updatedAt" desc, resp.id desc
-      limit 1
-    ) latest on true
-    where ra.id = any(${assignmentIds}::int[])
-      and (
-        ${actor.role === "OPS"}
-        or ra."organizationId" = ${actor.organizationId ?? -1}
-      )
-  `;
+  const counts = {
+    released: 0, skippedAlreadyReleased: 0, skippedNotCompleted: 0,
+    skippedBlocked: 0, skippedNoOutcome: ids.length - candidates.length,
+  };
 
-  const nowIso = new Date().toISOString();
+  for (const candidate of candidates) {
+    const outcome = await prisma.$transaction(async (tx) => {
+      await lockReviewReleaseLifecycle(tx, candidate.organizationId, candidate.id);
+      const assignment = await tx.reviewAssignment.findUnique({
+        where: { id: candidate.id },
+        select: { id: true, organizationId: true, vendorId: true, reviewRequestId: true, status: true,
+          reviewRequest: { select: { vendor: { select: { name: true } } } } },
+      });
+      if (!assignment || assignment.organizationId !== candidate.organizationId) return "skippedNoOutcome";
+      if (isCancelledReviewState(assignment.status) || await readReleaseRequestState(tx, assignment) !== "OPEN") {
+        return "skippedBlocked";
+      }
 
-  let released = 0;
-  let skippedAlreadyReleased = 0;
-  let skippedNotCompleted = 0;
-  let skippedBlocked = 0;
-  let skippedNoOutcome = 0;
+      const response = await tx.reviewResponse.findFirst({
+        where: { reviewAssignmentId: assignment.id },
+        orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
+      });
+      if (!response) return "skippedNoOutcome";
+      if (response.organizationId !== assignment.organizationId || response.reviewRequestId !== assignment.reviewRequestId) {
+        return "skippedBlocked";
+      }
 
-  for (const row of latestRows) {
-    if (!row.responseId) {
-      skippedNoOutcome += 1;
-      continue;
-    }
+      const payload = response.responses;
+      const fields = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
+      const intent = upper(fields.intent);
+      const releaseState = upper(fields.releaseState);
+      if (isCancelledReviewState(releaseState)) return "skippedBlocked";
+      if (releaseState === "RELEASED" || releaseState === "CONFIRMED" || intent === "RELEASE") {
+        return "skippedAlreadyReleased";
+      }
+      if (intent !== "COMPLETE" && releaseState !== "COMPLETED" && releaseState !== "READY_FOR_RELEASE") {
+        return "skippedNotCompleted";
+      }
 
-    const responses = asRecord(row.responses);
-    const intent = upper(responses.intent);
-    const releaseState = upper(responses.releaseState);
-    const assignmentStatus = upper(row.assignmentStatus);
+      const [gate] = await readGovernanceReleaseGateCounts(assignment.id, tx);
+      if (
+        fields.releaseBlocked === true || releaseState === "BLOCKED" ||
+        Number(gate.blockedPackages) !== 0 || Number(gate.readyPackages) !== Number(gate.totalPackages)
+      ) return "skippedBlocked";
 
-    if (releaseState === "RELEASED" || intent === "RELEASE") {
-      skippedAlreadyReleased += 1;
-      continue;
-    }
-
-    const isOutcomeComplete =
-      intent === "COMPLETE" ||
-      releaseState === "COMPLETED" ||
-      releaseState === "READY_FOR_RELEASE";
-
-    if (!isOutcomeComplete) {
-      skippedNotCompleted += 1;
-      continue;
-    }
-
-    const gateRows =
-      await readGovernanceReleaseGateCounts(
-        row.assignmentId,
-      );
-
-    const totalPackages =
-      Number(gateRows?.[0]?.totalPackages ?? 0);
-
-    const readyPackages =
-      Number(gateRows?.[0]?.readyPackages ?? 0);
-
-    const blockedPackages =
-      Number(gateRows?.[0]?.blockedPackages ?? 0);
-
-    const responseBlocked =
-      responses.releaseBlocked === true ||
-      releaseState === "BLOCKED";
-
-    const packageGateReady =
-      totalPackages === 0 ||
-      (
-        readyPackages === totalPackages &&
-        blockedPackages === 0
-      );
-
-    if (responseBlocked || !packageGateReady) {
-      skippedBlocked += 1;
-      continue;
-    }
-
-    const nextResponses = {
-      ...responses,
-      intent: "RELEASE",
-      releaseState: "RELEASED",
-      releasedAt:
-        typeof responses.releasedAt === "string" && responses.releasedAt
-          ? responses.releasedAt
-          : nowIso,
-      bulkReleasedAt: nowIso,
-      bulkReleasedBy: userId,
-    };
-
-    await prisma.$executeRaw`
-      update "ReviewResponse"
-      set
-        responses = cast(${JSON.stringify(nextResponses)} as jsonb),
-        "submittedAt" = coalesce("submittedAt", now()),
-        "updatedAt" = now()
-      where id = ${row.responseId}
-    `;
-
-    await prisma.$executeRaw`
-      update "ReviewAssignment"
-      set "updatedAt" = now()
-      where id = ${row.assignmentId}
-    `;
-
-    if (row.organizationId) {
-      await logActivityEvent({
-        organizationId: row.organizationId,
-        vendorId: row.vendorId,
-        type: "REVIEW_BULK_RELEASED",
-        title: `Review released - ${row.vendorName || `Assignment #${row.assignmentId}`}`,
-        description:
-          "A completed review was released through the Governance Ops bulk release workflow.",
-        metadata: {
-          assignmentId: row.assignmentId,
-          responseId: row.responseId,
-          releaseState: "RELEASED",
-          releasedAt: nowIso,
-          bulkReleased: true,
-          actorUserId: userId,
-        },
-        actor: {
-          userId: null,
-          name: actor.role,
-          email: null,
+      const now = new Date();
+      await tx.reviewResponse.update({
+        where: { id: response.id },
+        data: {
+          responses: { ...fields, intent: "RELEASE", releaseState: "RELEASED",
+            releasedAt: typeof fields.releasedAt === "string" && fields.releasedAt ? fields.releasedAt : now.toISOString(),
+            bulkReleasedAt: now.toISOString(), bulkReleasedBy: userId },
+          submittedAt: response.submittedAt ?? now,
+          updatedAt: now,
         },
       });
-    }
+      await tx.reviewAssignment.update({ where: { id: assignment.id }, data: { updatedAt: now } });
+      return { assignment, responseId: response.id, now };
+    }, { isolationLevel: "ReadCommitted" });
 
-    released += 1;
+    if (typeof outcome === "string") {
+      counts[outcome]++;
+      continue;
+    }
+    const { assignment, responseId, now } = outcome;
+    await logActivityEvent({
+      organizationId: assignment.organizationId,
+      vendorId: assignment.vendorId,
+      type: "REVIEW_BULK_RELEASED",
+      title: `Review released - ${assignment.reviewRequest?.vendor?.name || `Assignment #${assignment.id}`}`,
+      description: "A completed review was released through the Governance Ops bulk release workflow.",
+      metadata: { assignmentId: assignment.id, responseId, releaseState: "RELEASED",
+        releasedAt: now.toISOString(), bulkReleased: true, actorUserId: userId },
+      actor: { userId: null, name: actor.role, email: null },
+    });
+    counts.released++;
   }
 
-  const missing = assignmentIds.length - latestRows.length;
-
-  return NextResponse.json({
-    ok: true,
-    released,
-    skippedAlreadyReleased,
-    skippedNotCompleted,
-    skippedBlocked,
-    skippedNoOutcome: skippedNoOutcome + Math.max(0, missing),
-  });
+  return NextResponse.json({ ok: true, ...counts });
 }
-
-
-
-
-

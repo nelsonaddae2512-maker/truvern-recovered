@@ -1,5 +1,8 @@
 import prisma from "@/lib/prisma";
 import {
+  acquireOrganizationReviewCreditLock,
+} from "@/lib/repositories/review-credit-ledger-repository";
+import {
   lockReviewAssignment,
   persistAssignedReviewer,
   persistInternalAssignmentReset,
@@ -19,6 +22,8 @@ export type ReviewAssignmentAction =
   | "unassign";
 
 export type ReviewAssignmentServiceInput = {
+  authorizedOrganizationId: number;
+  expectedReservationEventKey?: string | null;
   assignmentId: number;
   action: ReviewAssignmentAction;
   actorUserId: string;
@@ -54,7 +59,7 @@ export type ReviewAssignmentSuccess = {
 
 export type ReviewAssignmentFailure = {
   ok: false;
-  status: 400 | 402 | 404 | 409;
+  status: 400 | 402 | 404 | 409 | 403;
   error: string;
   code?: string;
   requiredCredits?: number;
@@ -86,28 +91,7 @@ function validPositiveInteger(
   );
 }
 
-function resolveCreditCost(
-  inputCost: number | undefined,
-): number {
-  if (
-    validPositiveInteger(inputCost)
-  ) {
-    return inputCost;
-  }
 
-  const configured =
-    Number(
-      String(
-        process.env
-          .TRUVERN_REVIEW_CREDIT_COST ??
-          "",
-      ).trim(),
-    );
-
-  return validPositiveInteger(configured)
-    ? configured
-    : 1;
-}
 
 async function assignReviewer(
   tx: Parameters<
@@ -179,10 +163,7 @@ async function routeToTruvern(
     };
   }
 
-  const cost =
-    resolveCreditCost(
-      input.reviewCreditCost,
-    );
+  const cost = 1;
 
   const creditReservation =
     await reserveReviewCredits(
@@ -283,7 +264,56 @@ async function unassignReview(
       }
     | null = null;
 
+  if (
+    !isTruvern &&
+    input.expectedReservationEventKey != null
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      code: "REVIEW_RESERVATION_IDENTITY_CHANGED",
+      error: "The review assignment has changed. Refresh before continuing.",
+    };
+  }
+
   if (isTruvern) {
+    const expectedKey = input.expectedReservationEventKey;
+
+    if (
+      typeof expectedKey !== "string" ||
+      expectedKey.length === 0 ||
+      expectedKey.length > 256
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        code: "REVIEW_RESERVATION_IDENTITY_REQUIRED",
+        error: "Refresh the review before cancelling.",
+      };
+    }
+
+    const { resolution } = await resolveLockedReviewCreditState(
+      tx,
+      {
+        organizationId: assignment.organizationId,
+        assignmentId: assignment.id,
+        reviewRequestId: assignment.reviewRequestId,
+        vendorId: assignment.vendorId,
+      },
+    );
+
+    if (
+      resolution.state !== "RESERVED" ||
+      resolution.keys.reservation !== expectedKey
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        code: "REVIEW_RESERVATION_IDENTITY_CHANGED",
+        error: "The reservation has changed. Refresh before cancelling.",
+      };
+    }
+
     const reversal =
       await reverseReviewCredits(
         tx,
@@ -298,12 +328,21 @@ async function unassignReview(
             assignment.vendorId,
           actorUserId:
             input.actorUserId,
+          eventKey: resolution.keys.reversal,
           source:
             "review_assignment_unassign",
           note:
             "Reversed reserved Truvern credits after unassigning pending review.",
         },
       );
+
+    if (
+      reversal.reused ||
+      reversal.reversedCredits !== 1 ||
+      reversal.eventKey !== resolution.keys.reversal
+    ) {
+      throw new Error("REVIEW_CANCELLATION_REVERSAL_CONFLICT");
+    }
 
     /*
      * Preserve the previous response behavior:
@@ -344,6 +383,10 @@ async function unassignReview(
     creditReversal,
   };
 }
+
+import {
+  resolveLockedReviewCreditState,
+} from "@/lib/services/review-credit-ledger-service";
 
 export async function mutateReviewAssignment(
   input: ReviewAssignmentServiceInput,
@@ -404,7 +447,7 @@ export async function mutateReviewAssignment(
   }
   return prisma.$transaction(
     async (tx) => {
-      const assignment =
+      let assignment =
         await readReviewAssignment(
           tx,
           input.assignmentId,
@@ -419,10 +462,53 @@ export async function mutateReviewAssignment(
         };
       }
 
+      const initialAssignmentIdentity = {
+        id: assignment.id,
+        organizationId: assignment.organizationId,
+        vendorId: assignment.vendorId,
+        reviewRequestId: assignment.reviewRequestId,
+      };
+
+      await acquireOrganizationReviewCreditLock(
+        tx,
+        initialAssignmentIdentity.organizationId,
+      );
+
       await lockReviewAssignment(
         tx,
-        assignment,
+        initialAssignmentIdentity,
       );
+
+      const lockedAssignment = await readReviewAssignment(
+        tx,
+        initialAssignmentIdentity.id,
+      );
+
+      if (
+        !lockedAssignment ||
+        lockedAssignment.id !== initialAssignmentIdentity.id ||
+        lockedAssignment.organizationId !==
+          initialAssignmentIdentity.organizationId ||
+        lockedAssignment.vendorId !==
+          initialAssignmentIdentity.vendorId ||
+        lockedAssignment.reviewRequestId !==
+          initialAssignmentIdentity.reviewRequestId
+      ) {
+        throw new Error("REVIEW_ASSIGNMENT_IDENTITY_CHANGED");
+      }
+
+      assignment = lockedAssignment;
+
+      if (
+        !validPositiveInteger(input.authorizedOrganizationId) ||
+        assignment.organizationId !== input.authorizedOrganizationId
+      ) {
+        return {
+          ok: false,
+          status: 403,
+          error: "Forbidden",
+        };
+      }
 
       if (input.action === "assign") {
         return assignReviewer(
@@ -447,6 +533,6 @@ export async function mutateReviewAssignment(
         assignment,
         input,
       );
-    },
+    }, { isolationLevel: "ReadCommitted" },
   );
 }

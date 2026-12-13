@@ -1,172 +1,91 @@
 import { NextResponse } from "next/server";
-import type { Prisma } from "@prisma/client";
+import prisma from "@/lib/prisma";
+import { normalizeVendorFrameworkAssessmentToken } from "@/lib/auth/vendor-framework-assessment-token";
 import { writeGovernanceAuditLog } from "@/lib/governance/audit-log";
-import { createEvidenceUploadUrl } from "@/lib/storage/evidence-storage";
-import { findVendorFrameworkAssessmentByToken } from "@/lib/auth/vendor-framework-assessment-token";
+import { findTruvernFrameworkAssessment } from "@/lib/repositories/truvern-framework-assessment-repository";
 import { findFirstTruvernAssessmentResponse, updateTruvernAssessmentResponse } from "@/lib/repositories/truvern-assessment-response-repository";
+import { createEvidenceUploadUrl, validateEvidenceUpload } from "@/lib/storage/evidence-storage";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const revalidate = 0;
 
-type RouteContext = {
-  params: Promise<{ token: string }>;
-};
-
-function parseId(value: unknown) {
-  const id = Number(value);
-  return Number.isInteger(id) && id > 0 ? id : null;
+function id(value: unknown) {
+  if (typeof value !== "number" && (typeof value !== "string" || !/^[1-9]\d*$/.test(value))) return null;
+  const number = Number(value);
+  return Number.isInteger(number) && number > 0 && number <= 2147483647 ? number : null;
 }
-
-function evidenceArray(value: unknown): any[] {
-  if (Array.isArray(value)) return value;
-
-  if (
-    value &&
-    typeof value === "object" &&
-    Array.isArray((value as any).files)
-  ) {
-    return (value as any).files;
-  }
-
-  return [];
+function failure(error: string, status: number) {
+  return { ok: false as const, error, status };
 }
+const writableStates = new Set(["DRAFT", "SENT_TO_VENDOR", "VENDOR_IN_PROGRESS"]);
 
-export async function POST(
-  request: Request,
-  context: RouteContext,
-) {
+export async function POST(request: Request, { params }: { params: Promise<{ token: string }> }) {
   try {
-    const { token } = await context.params;
-
-    const assessment =
-      await findVendorFrameworkAssessmentByToken(token);
-
-    if (!assessment) {
-      return NextResponse.json(
-        { ok: false, error: "Assessment not found." },
-        { status: 404 },
-      );
+    const { token } = await params;
+    if (!token || normalizeVendorFrameworkAssessmentToken(token) !== token) {
+      return NextResponse.json({ ok: false, error: "Assessment not found." }, { status: 404 });
     }
 
-    if (assessment.submittedAt) {
-      return NextResponse.json(
-        {
-          ok: false,
-          error: "Response evidence cannot be added after assessment submission.",
-        },
-        { status: 409 },
-      );
-    }
+    const result = await prisma.$transaction(async tx => {
+      // This is the same unique current-token lookup as the accepted framework link resolver.
+      const assessment = await findTruvernFrameworkAssessment({
+        where: { vendorToken: token },
+        select: { id: true, organizationId: true, vendorId: true, vendorToken: true,
+          submittedAt: true, releasedAt: true, status: true },
+      }, tx);
+      if (!assessment || assessment.vendorToken !== token || assessment.organizationId == null || assessment.vendorId == null) {
+        return failure("Assessment not found.", 404);
+      }
+      if (assessment.submittedAt || assessment.releasedAt || !writableStates.has(assessment.status)) {
+        return failure("Response evidence cannot be added after assessment submission or lock.", 409);
+      }
 
-    const body =
-      await request.json().catch(() => ({}));
+      const body = await request.json().catch(() => null);
+      const responseId = id(body?.responseId);
+      if (!responseId || body?.remediationId != null || body?.attestationId != null) {
+        return failure("A valid responseId is required.", 400);
+      }
+      const sizeBytes = body.sizeBytes == null ? null : id(body.sizeBytes);
+      if (body.sizeBytes != null && sizeBytes === null) return failure("Invalid evidence size.", 400);
+      const where = {
+        id: responseId, assessmentId: assessment.id,
+        assessment: { vendorToken: token, organizationId: assessment.organizationId, vendorId: assessment.vendorId },
+      };
+      const response = await findFirstTruvernAssessmentResponse({ where, select: { evidence: true } }, tx);
+      if (!response) return failure("Response not found.", 404);
+      if (process.env.VERCEL_ENV === "preview") return failure("TRUVERN_PREVIEW_STORAGE_DISABLED", 503);
 
-    const responseId =
-      parseId(body.responseId);
+      const input = { assessmentId: assessment.id, responseId, sizeBytes,
+        filename: typeof body.filename === "string" ? body.filename : "",
+        contentType: typeof body.contentType === "string" ? body.contentType : "",
+      };
+      try {
+        validateEvidenceUpload(input);
+      } catch (error) {
+        return failure(error instanceof Error ? error.message : "Invalid evidence upload.", 400);
+      }
 
-    const filename =
-      typeof body.filename === "string"
-        ? body.filename
-        : "";
-
-    const contentType =
-      typeof body.contentType === "string"
-        ? body.contentType
-        : "";
-
-    const sizeBytes =
-      parseId(body.sizeBytes) ?? null;
-
-    if (!responseId) {
-      return NextResponse.json(
-        { ok: false, error: "responseId is required." },
-        { status: 400 },
-      );
-    }
-
-    const response =
-      await findFirstTruvernAssessmentResponse({
-        where: {
-          id: responseId,
-          assessmentId: assessment.id,
-        },
-        select: {
-          id: true,
-          evidence: true,
-        },
-      });
-
-    if (!response) {
-      return NextResponse.json(
-        { ok: false, error: "Response not found." },
-        { status: 404 },
-      );
-    }
-
-    const upload =
-      await createEvidenceUploadUrl({
-        assessmentId: assessment.id,
-        responseId,
-        filename,
-        contentType,
-        sizeBytes,
-      });
-
-    const files =
-      evidenceArray(response.evidence);
-
-    const evidence = {
-      files: [
-        ...files,
-        {
-          ...upload,
-          status: "PENDING_UPLOAD",
-          createdAt: new Date().toISOString(),
-          scope: "response",
-        },
-      ],
-    };
-
-    await updateTruvernAssessmentResponse({
-      where: {
-        id: responseId,
-      },
-      data: {
-        evidence: evidence as Prisma.InputJsonValue,
-      },
-    });
+      const upload = await createEvidenceUploadUrl(input);
+      const current = response.evidence;
+      const files = Array.isArray(current) ? current :
+        current && typeof current === "object" && Array.isArray(current.files) ? current.files : [];
+      await updateTruvernAssessmentResponse({ where, data: { evidence: { files: [...files, {
+        evidenceId: upload.evidenceId, key: upload.key, filename: upload.filename,
+        contentType: upload.contentType, sizeBytes: upload.sizeBytes,
+        status: "PENDING_UPLOAD", scope: "response", createdAt: new Date().toISOString(),
+      }] } } }, tx);
+      return { ok: true as const, upload, assessment, responseId };
+    }, { isolationLevel: "Serializable" });
+    if (!result.ok) return NextResponse.json({ ok: false, error: result.error }, { status: result.status });
 
     await writeGovernanceAuditLog({
-      organizationId: assessment.organizationId,
-      entityType: "TruvernFrameworkAssessment",
-      entityId: assessment.id,
-      action: "FRAMEWORK_EVIDENCE_UPLOAD_URL_CREATED",
-      message: "Vendor evidence upload URL was created.",
-      metadata: {
-        scope: "evidence",
-        responseId,
-        evidenceId: upload.evidenceId,
-        key: upload.key,
-        filename: upload.filename,
-        source: "vendor-framework-assessment-token",
-      },
+      organizationId: result.assessment.organizationId, entityType: "TruvernFrameworkAssessment", entityId: result.assessment.id,
+      action: "FRAMEWORK_EVIDENCE_UPLOAD_URL_CREATED", message: "Vendor evidence upload URL was created.",
+      metadata: { scope: "response", responseId: result.responseId, evidenceId: result.upload.evidenceId,
+        key: result.upload.key, filename: result.upload.filename, source: "vendor-framework-assessment-token" },
     });
-
-    return NextResponse.json({
-      ok: true,
-      upload,
-    });
-  } catch (error) {
-    return NextResponse.json(
-      {
-        ok: false,
-        error:
-          error instanceof Error
-            ? error.message
-            : "Failed to create evidence upload URL.",
-      },
-      { status: 500 },
-    );
+    return NextResponse.json({ ok: true, upload: result.upload }, { headers: { "Cache-Control": "private, no-store" } });
+  } catch {
+    return NextResponse.json({ ok: false, error: "Failed to create evidence upload URL." }, { status: 500 });
   }
 }

@@ -23,11 +23,23 @@ type RouteContext = {
   params: Promise<{ id: string }>;
 };
 
-function safeInt(value: unknown) {
-  const parsed = Number(String(value ?? "").trim());
+function safeInt(value: unknown): number | null {
+  if (typeof value !== "string" &&
+      typeof value !== "number") {
+    return null;
+  }
 
-  return Number.isFinite(parsed) && parsed > 0
-    ? Math.floor(parsed)
+  if (typeof value === "string" &&
+      !/^[1-9][0-9]*$/.test(value)) {
+    return null;
+  }
+
+  const parsed = Number(value);
+
+  return Number.isSafeInteger(parsed) &&
+    parsed > 0 &&
+    parsed <= 2147483647
+    ? parsed
     : null;
 }
 
@@ -101,14 +113,11 @@ export async function POST(_request: Request, context: RouteContext) {
     if (authResponse) {
       return authResponse;
     }
-    const message =
-      error instanceof Error
-        ? safeStr(error.message)
-        : "";
+    
 
     return json(500, {
       ok: false,
-      error: message || "Failed to reopen assessment run.",
+      error: "Failed to reopen assessment run.",
     });
   }
 }

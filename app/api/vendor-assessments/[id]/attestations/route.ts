@@ -1,3 +1,6 @@
+
+import { countTruvernRemediationRequests as __dr9b_countTruvernRemediationRequests } from "@/lib/repositories/truvern-remediation-request-repository";
+import { countTruvernAssessmentAttestations as __dr9b_countTruvernAssessmentAttestations } from "@/lib/repositories/truvern-assessment-attestation-repository";
 import { NextResponse } from "next/server";
 import { governanceAuthErrorResponse } from "@/lib/auth/governance-auth-errors";
 import { Prisma } from "@prisma/client";
@@ -74,7 +77,7 @@ export async function PATCH(request: Request, context: RouteContext) {
       pendingRemediation,
       pendingAttestations,
     ] = await Promise.all([
-      prisma.truvernRemediationRequest.count({
+      __dr9b_countTruvernRemediationRequests({
         where: {
           finding: {
             assessmentId,
@@ -86,14 +89,14 @@ export async function PATCH(request: Request, context: RouteContext) {
             ],
           },
         },
-      }),
+      }, prisma),
 
-      prisma.truvernAssessmentAttestation.count({
+      __dr9b_countTruvernAssessmentAttestations({
         where: {
           assessmentId,
           status: "REQUESTED",
         },
-      }),
+      }, prisma),
     ]);
 
     if (

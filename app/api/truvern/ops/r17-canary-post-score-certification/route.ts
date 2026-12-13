@@ -1,4 +1,9 @@
-﻿import { NextResponse } from "next/server";
+﻿
+import { findTruvernFrameworkAssessment as __dr9b_findTruvernFrameworkAssessment } from "@/lib/repositories/truvern-framework-assessment-repository";
+import { persistApiTruvernAssessmentResponseFindMany as __dr9b_persistApiTruvernAssessmentResponseFindMany } from "@/lib/repositories/api-persistence-extension-repository";
+import { countTruvernRemediationRequests as __dr9b_countTruvernRemediationRequests } from "@/lib/repositories/truvern-remediation-request-repository";
+import { persistApiAuditLogFindMany as __dr9b_persistApiAuditLogFindMany } from "@/lib/repositories/api-persistence-extension-repository";
+import { NextResponse } from "next/server";
 
 import { requireOpsAccess } from "@/lib/auth/truvern-governance";
 import prisma from "@/lib/prisma";
@@ -17,7 +22,7 @@ export async function GET() {
     await requireOpsAccess();
 
     const assessment =
-      await prisma.truvernFrameworkAssessment.findUnique({
+      await __dr9b_findTruvernFrameworkAssessment({
         where: {
           id: CANARY_ID,
         },
@@ -44,7 +49,7 @@ export async function GET() {
             },
           },
         },
-      });
+      }, prisma);
 
     if (!assessment) {
       return NextResponse.json(
@@ -76,7 +81,7 @@ export async function GET() {
     }
 
     const responses =
-      await prisma.truvernAssessmentResponse.findMany({
+      await __dr9b_persistApiTruvernAssessmentResponseFindMany({
         where: {
           assessmentId: CANARY_ID,
         },
@@ -84,7 +89,7 @@ export async function GET() {
           answer: true,
           score: true,
         },
-      });
+      }, prisma);
 
     const answeredCount =
       responses.filter((response) => {
@@ -102,16 +107,16 @@ export async function GET() {
       ).length;
 
     const remediationCount =
-      await prisma.truvernRemediationRequest.count({
+      await __dr9b_countTruvernRemediationRequests({
         where: {
           finding: {
             assessmentId: CANARY_ID,
           },
         },
-      });
+      }, prisma);
 
     const scoreAudits =
-      await prisma.auditLog.findMany({
+      await __dr9b_persistApiAuditLogFindMany({
         where: {
           entityType: "TruvernFrameworkAssessment",
           entityId: String(CANARY_ID),
@@ -131,7 +136,7 @@ export async function GET() {
         orderBy: {
           createdAt: "desc",
         },
-      });
+      }, prisma);
 
     const scoringMetadata =
       assessment.metadata &&

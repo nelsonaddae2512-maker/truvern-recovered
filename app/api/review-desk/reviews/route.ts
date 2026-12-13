@@ -48,12 +48,25 @@ async function requireApiAuth() {
 }
 
 function toInt(v: unknown) {
-  const n = Number(String(v ?? "").trim());
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+  if (typeof v !== "number" && typeof v !== "string") {
+    return null;
+  }
+
+  if (typeof v === "string" && !/^[0-9]+$/.test(v)) {
+    return null;
+  }
+
+  const n = typeof v === "number" ? v : Number(v);
+
+  return Number.isSafeInteger(n) &&
+    n > 0 &&
+    n <= 2147483647
+    ? n
+    : null;
 }
 
 function reviewCreditCost() {
-  return toInt(process.env.TRUVERN_REVIEW_CREDIT_COST) ?? 1;
+  return 1;
 }
 
 function upper(v: unknown) {
@@ -144,9 +157,23 @@ async function getTruvernAccess(organizationId: number) {
     consumedCredits: aggregate._sum.consumedDelta ?? 0,
   };
 
-  const availableCredits = Number(balance?.availableCredits ?? 0);
-  const reservedCredits = Number(balance?.reservedCredits ?? 0);
-  const consumedCredits = Number(balance?.consumedCredits ?? 0);
+  const availableCredits = balance.availableCredits;
+  const reservedCredits = balance.reservedCredits;
+  const consumedCredits = balance.consumedCredits;
+
+  for (const value of [
+    availableCredits,
+    reservedCredits,
+    consumedCredits,
+  ]) {
+    if (
+      typeof value !== "number" ||
+      !Number.isSafeInteger(value) ||
+      value < 0
+    ) {
+      throw new Error("TRUVERN_CREDIT_LEDGER_INVALID");
+    }
+  }
 
   const orgRows = await prisma.$queryRaw<OrgJsonRow[]>`
     select to_jsonb(o) as "orgJson"
@@ -157,10 +184,10 @@ async function getTruvernAccess(organizationId: number) {
 
   const org = orgRows[0]?.orgJson ?? {};
   const eligiblePlan = resolveEligiblePlan(org);
-  const override = hasActiveOverride(org);
+  // Access overrides do not substitute for funding.
 
   return {
-    allowed: availableCredits >= requiredCredits || override,
+    allowed: availableCredits >= requiredCredits,
     requiredCredits,
     availableCredits,
     reservedCredits,
@@ -170,13 +197,12 @@ async function getTruvernAccess(organizationId: number) {
 }
 
 export async function POST(req: Request) {
-  const gate = await requireApiAuth();
-
-  if (!gate.ok) {
-    return gate.response;
-  }
-
   try {
+    const gate = await requireApiAuth();
+
+    if (!gate.ok) {
+      return gate.response;
+    }
     const body = await req.json().catch(() => ({}));
     const vendorId = toInt(body?.vendorId);
 
@@ -222,7 +248,7 @@ export async function POST(req: Request) {
         ok: false,
         code: "TRUVERN_ACCESS_REQUIRED",
         error:
-          "Truvern Expert Review requires available Truvern credits or an eligible plan.",
+          "Truvern Expert Review requires an available Truvern credit.",
         requiredCredits: access.requiredCredits,
         availableCredits: access.availableCredits,
         reservedCredits: access.reservedCredits,
@@ -237,10 +263,10 @@ export async function POST(req: Request) {
       redirectUrl: `/review-desk?vendorId=${vendorId}`,
     });
   } catch (error) {
+    console.error("TRUVERN_REVIEW_INTAKE_ERROR", error);
     return json(500, {
       ok: false,
       error: "Failed to create review intake",
-      detail: error instanceof Error ? error.message : "Unknown error",
     });
   }
 }

@@ -106,6 +106,22 @@ export function requireGovernanceCapability(
 }
 
 function parseOpsUsers() {
+  if (process.env.VERCEL_ENV === "preview") {
+    const configured = String(process.env.TRUVERN_OPS_USERS ?? "")
+      .split(",")
+      .map((value) => value.trim())
+      .filter(Boolean);
+
+    if (
+      configured.length === 1 &&
+      configured[0] === "user_3N2nVsIL1jzeq5ofoch7KScPQrd"
+    ) {
+      return new Set(["user_3N2nVsIL1jzeq5ofoch7KScPQrd"]);
+    }
+
+    return new Set<string>();
+  }
+
   return new Set(
     (process.env.TRUVERN_OPS_USERS ?? "")
       .split(",")
@@ -181,7 +197,11 @@ export async function getGovernanceActor(): Promise<GovernanceActor> {
   const opsUsers = parseOpsUsers();
   const truvernAccess = await getCurrentTruvernAccess();
 
-  if (opsUsers.has(userId) || truvernAccess.isTruvernOperator) {
+  if (
+    process.env.VERCEL_ENV === "preview"
+      ? opsUsers.has(userId)
+      : opsUsers.has(userId) || truvernAccess.isTruvernOperator
+  ) {
     return {
       userId,
       organizationId: null,

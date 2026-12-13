@@ -1,4 +1,10 @@
-﻿import crypto from "node:crypto";
+﻿
+import { persistApiUserFindUnique as __dr9b_persistApiUserFindUnique } from "@/lib/repositories/api-persistence-extension-repository";
+import { persistApiOrganizationFindUnique } from "@/lib/repositories/api-persistence-extension-repository";
+import { persistApiUserCount as __dr9b_persistApiUserCount } from "@/lib/repositories/api-persistence-extension-repository";
+import { persistApiOrganizationCount as __dr9b_persistApiOrganizationCount } from "@/lib/repositories/api-persistence-extension-repository";
+import { persistApiOrgMembershipFindUnique as __dr9b_persistApiOrgMembershipFindUnique } from "@/lib/repositories/api-persistence-extension-repository";
+import crypto from "node:crypto";
 
 import { auth } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
@@ -80,7 +86,7 @@ export async function GET() {
     liveOrganizationBindingCount,
     organization8Membership,
   ] = await prisma.$transaction([
-    prisma.user.findUnique({
+    __dr9b_persistApiUserFindUnique({
       where: {
         id: EXPECTED.userId,
       },
@@ -98,9 +104,9 @@ export async function GET() {
           },
         },
       },
-    }),
+    }, prisma),
 
-    prisma.organization.findUnique({
+    persistApiOrganizationFindUnique({
       where: {
         id: EXPECTED.organizationId,
       },
@@ -108,21 +114,21 @@ export async function GET() {
         id: true,
         clerkOrgId: true,
       },
-    }),
+    }, prisma),
 
-    prisma.user.count({
+    __dr9b_persistApiUserCount({
       where: {
         clerkId: authenticatedUserId,
       },
-    }),
+    }, prisma),
 
-    prisma.organization.count({
+    __dr9b_persistApiOrganizationCount({
       where: {
         clerkOrgId: authenticatedOrganizationId,
       },
-    }),
+    }, prisma),
 
-    prisma.orgMembership.findUnique({
+    __dr9b_persistApiOrgMembershipFindUnique({
       where: {
         userId_organizationId: {
           userId: EXPECTED.userId,
@@ -134,7 +140,7 @@ export async function GET() {
         id: true,
         role: true,
       },
-    }),
+    }, prisma),
   ]);
 
   if (!user || !organization) {
@@ -149,11 +155,11 @@ export async function GET() {
   }
 
   const oldOrganization8BindingCount =
-    await prisma.organization.count({
+    await __dr9b_persistApiOrganizationCount({
       where: {
         clerkOrgId: organization.clerkOrgId,
       },
-    });
+    }, prisma);
 
   return json({
     ok: true,

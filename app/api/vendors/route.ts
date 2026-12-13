@@ -1,3 +1,6 @@
+
+import { createVendor as __dr9b_createVendor } from "@/lib/repositories/vendor-repository";
+import { persistApiVendorContactCreate as __dr9b_persistApiVendorContactCreate } from "@/lib/repositories/api-persistence-extension-repository";
 import { NextResponse } from "next/server";
 import { requireDbOrganization } from "@/lib/org-db";
 import { Prisma, VendorContactRole, VendorCriticality, VendorTier } from "@prisma/client";
@@ -130,7 +133,7 @@ export async function POST(request: Request) {
     const vendor =
       await prisma.$transaction(async (tx) => {
         const createdVendor =
-          await tx.vendor.create({
+          await __dr9b_createVendor({
             data: {
               name,
               organizationId: org.id,
@@ -155,13 +158,13 @@ export async function POST(request: Request) {
               id: true,
               name: true,
             },
-          });
+          }, tx);
 
         if (
           primaryContactName &&
           primaryContactEmail
         ) {
-          await tx.vendorContact.create({
+          await __dr9b_persistApiVendorContactCreate({
             data: {
               vendorId: createdVendor.id,
               name: primaryContactName,
@@ -171,7 +174,7 @@ export async function POST(request: Request) {
               role: VendorContactRole.PRIMARY,
               isPrimary: true,
             },
-          });
+          }, tx);
         }
 
         return createdVendor;

@@ -4,6 +4,9 @@ import Stripe from "stripe";
 let stripeClient: Stripe | null = null;
 
 export function getStripe(): Stripe {
+  if (process.env.VERCEL_ENV === "preview") {
+    throw new Error("TRUVERN_PREVIEW_STRIPE_DISABLED");
+  }
   const key = process.env.STRIPE_SECRET_KEY;
   if (!key) {
     throw new Error("STRIPE_SECRET_KEY not set");

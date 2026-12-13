@@ -1,3 +1,5 @@
+
+import { persistApiReviewAssignmentFindUnique as __dr9b_persistApiReviewAssignmentFindUnique } from "@/lib/repositories/api-persistence-extension-repository";
 import { auth } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
 import prisma from "@/lib/prisma";
@@ -24,10 +26,10 @@ function safeInt(
     Number(String(value ?? "").trim());
 
   return (
-    Number.isFinite(parsed) &&
+    Number.isSafeInteger(parsed) && parsed <= 2147483647 &&
     parsed > 0
   )
-    ? Math.floor(parsed)
+    ? parsed
     : null;
 }
 
@@ -94,14 +96,14 @@ export async function POST(
       .catch(() => ({}));
 
   const assignment =
-    await prisma.reviewAssignment.findUnique({
+    await __dr9b_persistApiReviewAssignmentFindUnique({
       where: {
         id: assignmentId,
       },
       select: {
         organizationId: true,
       },
-    });
+    }, prisma);
 
   if (!assignment) {
     return json(404, {
@@ -127,6 +129,7 @@ export async function POST(
     await confirmReviewRelease({
       assignmentId,
       actorUserId: userId,
+      authorizedOrganizationId: assignment.organizationId,
       acceptedAcknowledgement:
         body?.acceptedAcknowledgement === true,
       acknowledgementType:

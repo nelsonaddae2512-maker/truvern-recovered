@@ -1,4 +1,11 @@
 import { createHash } from "node:crypto";
+import { GovernanceAuthError } from "@/lib/auth/governance-auth-errors";
+import { lockReviewReleaseLifecycle, readReleaseRequestState } from "@/lib/services/release/review-release-lifecycle";
+import prisma from "@/lib/prisma";
+import {
+  requireGovernanceCapability,
+  requireReviewerAccess,
+} from "@/lib/auth/truvern-governance";
 import {
   persistGovernanceTransparencyLedgerEntry,
   persistVendorGovernanceMemory,
@@ -57,7 +64,7 @@ function upper(v: unknown) {
 
 function safeInt(v: unknown) {
   const n = Number(String(v ?? "").trim());
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+  return Number.isSafeInteger(n) && n > 0 && n <= 2147483647 ? n : null;
 }
 
 export type ReviewReleaseServiceResponse = {
@@ -68,6 +75,7 @@ export type ReviewReleaseServiceResponse = {
 export type ConfirmReviewReleaseInput = {
   assignmentId: number;
   actorUserId: string;
+  authorizedOrganizationId: number;
   acceptedAcknowledgement: boolean;
   acknowledgementType?: string | null;
 };
@@ -108,7 +116,15 @@ export async function confirmReviewRelease(
     userId: safeStr(input.actorUserId),
   };
 
-  try {if (!assignmentId) {
+  try {
+    if (!gate.userId) {
+      return serviceResult(401, {
+        ok: false,
+        error: "Unauthorized.",
+      });
+    }
+
+    if (!assignmentId) {
       return serviceResult(400, { ok: false, error: "Invalid assignment id." });
     }
 
@@ -130,18 +146,76 @@ export async function confirmReviewRelease(
           "Customer acknowledgement acceptance is required before release confirmation.",
       });
     }
-    const assignment =
-  await readReviewReleaseAssignment(assignmentId);
+    const authorizedOrganizationId = input.authorizedOrganizationId;
+
+    if (
+      !Number.isSafeInteger(authorizedOrganizationId) ||
+      authorizedOrganizationId <= 0 ||
+      authorizedOrganizationId > 2147483647
+    ) {
+      return serviceResult(403, {
+        ok: false,
+        error: "Invalid authorized organization.",
+      });
+    }
+
+    let checkpointRequired = false;
+
+    const result = await prisma.$transaction(async (tx) => {
+      await lockReviewReleaseLifecycle(tx, authorizedOrganizationId, assignmentId);
+
+      const actor = await requireReviewerAccess();
+      requireGovernanceCapability(actor, "report.release");
+
+      if (
+        actor.userId !== gate.userId ||
+        (
+          actor.role !== "OPS" &&
+          actor.organizationId !== authorizedOrganizationId
+        )
+      ) {
+        return serviceResult(403, {
+          ok: false,
+          error: "Release authority required.",
+        });
+      }
+
+      const assignment =
+        await readReviewReleaseAssignment(assignmentId, tx);
+
+      if (
+        assignment &&
+        assignment.organizationId !== authorizedOrganizationId
+      ) {
+        return serviceResult(403, {
+          ok: false,
+          error: "Review assignment scope changed.",
+        });
+      }
 
     if (!assignment) {
       return serviceResult(404, { ok: false, error: "Review assignment not found." });
     }
 
     const response =
-  await readLatestReviewReleaseResponse(assignmentId);
+  await readLatestReviewReleaseResponse(assignmentId, tx);
 
     if (!response) {
       return serviceResult(404, { ok: false, error: "Review response not found." });
+    }
+
+    if (
+      response.reviewAssignmentId !== assignmentId ||
+      response.reviewRequestId !== assignment.reviewRequestId ||
+      (
+        response.organizationId != null &&
+        response.organizationId !== assignment.organizationId
+      )
+    ) {
+      return serviceResult(409, {
+        ok: false,
+        error: "Review response scope conflict.",
+      });
     }
 
     const existing =
@@ -150,9 +224,66 @@ export async function confirmReviewRelease(
         : {};
 
     const releaseState = upper(existing.releaseState);
-    const assignmentType = upper(
-      existing.assignmentType || assignment.assignmentType || assignment.type,
-    );
+
+    const currentAssignment = await tx.reviewAssignment.findUnique({
+      where: { id: assignmentId },
+      select: {
+        id: true,
+        organizationId: true,
+        vendorId: true,
+        reviewRequestId: true,
+        status: true,
+      },
+    });
+
+    if (
+      !currentAssignment ||
+      currentAssignment.id !== assignmentId ||
+      currentAssignment.organizationId !== authorizedOrganizationId
+    ) {
+      return serviceResult(409, {
+        ok: false,
+        error: "Review assignment context changed.",
+      });
+    }
+
+    if (
+      ["CANCELLED", "CANCELED"].includes(upper(currentAssignment.status)) ||
+      ["CANCELLED", "CANCELED"].includes(releaseState)
+    ) {
+      return serviceResult(409, {
+        ok: false,
+        error: "A cancelled review cannot be released.",
+      });
+    }
+    const requestState = await readReleaseRequestState(tx, currentAssignment);
+    if (requestState !== "OPEN") {
+      return serviceResult(409, {
+        ok: false,
+        error: requestState === "CANCELLED"
+          ? "A cancelled review cannot be released."
+          : "Review request context conflict.",
+      });
+    }
+    if (currentAssignment.vendorId !== assignment.vendorId) {
+      return serviceResult(409, { ok: false, error: "Review vendor context conflict." });
+    }
+
+    const assignmentType =
+      upper(assignment.assignmentType || assignment.type);
+
+    if (
+      !assignmentType ||
+      (
+        upper(existing.assignmentType) &&
+        upper(existing.assignmentType) !== assignmentType
+      )
+    ) {
+      return serviceResult(409, {
+        ok: false,
+        error: "Review assignment type conflict.",
+      });
+    }
 
     const isTruvern = assignmentType === "TRUVERN";
     const isInternal = assignmentType === "INTERNAL";
@@ -170,7 +301,44 @@ export async function confirmReviewRelease(
       });
     }
 
+    const consumeForRelease = async (
+      operation: "CONFIRM_RELEASE" | "VERIFY_CONFIRMED",
+    ) => {
+      if (!isTruvern) {
+        return {
+          consumed: false,
+          alreadyConsumed: false,
+          reservedCredits: 0,
+          eventKey: null,
+        };
+      }
+
+      const vendorId = assignment.vendorId;
+
+      if (
+        typeof vendorId !== "number" ||
+        !Number.isSafeInteger(vendorId) ||
+        vendorId <= 0 ||
+        vendorId > 2147483647
+      ) {
+        throw new Error("INVALID_RELEASE_VENDOR_SCOPE");
+      }
+
+      return consumeReservedReviewCredits(tx, {
+        assignmentId,
+        responseId: response.id,
+        organizationId: assignment.organizationId,
+        reviewRequestId: assignment.reviewRequestId ?? null,
+        vendorId,
+        vendorName: assignment.vendorName ?? null,
+        actorUserId: gate.userId,
+        operation,
+      });
+    };
+
     if (releaseState === "CONFIRMED") {
+      const creditConsumption =
+        await consumeForRelease("VERIFY_CONFIRMED");
       const existingSeal =
         existing?.governanceReleaseSnapshot?.governanceSeal &&
         typeof existing.governanceReleaseSnapshot.governanceSeal === "object"
@@ -182,13 +350,7 @@ export async function confirmReviewRelease(
         existingSeal?.transparencyLedgerEntry
       ) {
 
-      const creditConsumption = await consumeReservedReviewCredits({
-          assignmentId,
-          responseId: response.id,
-          organizationId: assignment.organizationId,
-          vendorId: assignment.vendorId ?? null,
-          vendorName: assignment.vendorName ?? null,
-        });
+      
 
           return serviceResult(200, {
           ok: true,
@@ -220,7 +382,12 @@ export async function confirmReviewRelease(
         timestamp: sealedAt,
       });
 
-      const previousEntryHash = await readLatestGovernanceTransparencyEntryHash();
+      await tx.$executeRaw`
+        SELECT pg_advisory_xact_lock(1414682180::bigint)
+      `;
+
+      const previousEntryHash =
+        await readLatestGovernanceTransparencyEntryHash(tx);
 
       const transparencyLedgerEntry = generateLedgerEntry({
         assignmentId,
@@ -232,7 +399,7 @@ export async function confirmReviewRelease(
         previousEntryHash,
       });
 
-      await persistGovernanceTransparencyLedgerEntry(transparencyLedgerEntry);
+      await persistGovernanceTransparencyLedgerEntry(transparencyLedgerEntry, tx); checkpointRequired = true;
 const nextResponses = {
         ...existing,
         governanceSeal: {
@@ -251,15 +418,15 @@ const nextResponses = {
       };
 
 
-      const creditConsumption = await consumeReservedReviewCredits({
-        assignmentId,
-        responseId: response.id,
-        organizationId: assignment.organizationId,
-        vendorId: assignment.vendorId ?? null,
-        vendorName: assignment.vendorName ?? null,
-      });
+      
 
-          return serviceResult(200, {
+          await updateReviewResponseResponses(
+        response.id,
+        nextResponses,
+        tx,
+      );
+
+      return serviceResult(200, {
         ok: true,
         responseId: response.id,
         releaseState: "CONFIRMED",
@@ -370,7 +537,12 @@ const nextResponses = {
       timestamp: confirmedAt,
     });
 
-    const previousEntryHash = await readLatestGovernanceTransparencyEntryHash();
+    await tx.$executeRaw`
+        SELECT pg_advisory_xact_lock(1414682180::bigint)
+      `;
+
+      const previousEntryHash =
+        await readLatestGovernanceTransparencyEntryHash(tx);
 
     const transparencyLedgerEntry = generateLedgerEntry({
       assignmentId,
@@ -382,12 +554,11 @@ const nextResponses = {
       previousEntryHash,
     });
 
-    await persistGovernanceTransparencyLedgerEntry(transparencyLedgerEntry);
+    await persistGovernanceTransparencyLedgerEntry(transparencyLedgerEntry, tx); checkpointRequired = true;
 
     const remediationRows =
       await readReviewReleaseEvidenceRequests(
-        Number(assignment.vendorId),
-      );
+        Number(assignment.vendorId), tx);
     const {
       remediationRequests,
       remediationOpenCount,
@@ -402,7 +573,7 @@ const nextResponses = {
       responseId: response.id,
       vendorId: assignment.vendorId ?? null,
     });
-    const releasedEvidence = await getReviewEvidence(assignmentId);
+    const releasedEvidence = await getReviewEvidence(assignmentId, tx);
 
     const evidenceSnapshot = buildEvidenceSnapshot({
       source: "review",
@@ -580,7 +751,7 @@ const nextResponses = {
     await updateReviewResponseResponses(
       response.id,
       nextResponses,
-    );
+    tx,);
 
     const reassessmentSchedule =
       assignment.vendorId
@@ -588,7 +759,7 @@ const nextResponses = {
             vendorId: assignment.vendorId,
             completedAt:
               new Date(confirmedAt),
-          })
+          }, tx)
         : null;
 
     // VENDOR_GOVERNANCE_MEMORY_SNAPSHOT
@@ -643,16 +814,10 @@ const nextResponses = {
         memorySnapshot?.remediationSnapshot?.reviewerConditions ?? [],
       attestationRequests: [],
       releaseConditions: conditions,
-    });
+    }, tx);
     }
-    const creditConsumption = await consumeReservedReviewCredits({
-      assignmentId,
-      responseId: response.id,
-      organizationId: assignment.organizationId,
-      vendorId: assignment.vendorId ?? null,
-      vendorName: assignment.vendorName ?? null,
-
-    });
+    const creditConsumption =
+      await consumeForRelease("CONFIRM_RELEASE");
 
     const immutableManifestSnapshot =
       (nextResponses as any).governanceReleaseSnapshot || nextResponses;
@@ -682,7 +847,7 @@ const nextResponses = {
         fundingSnapshot,
         cryptographicSignature: governanceSignature,
       },
-    });
+    }, tx);
     await createOrgNotification({
       organizationId: Number(assignment?.organizationId || 0) || null,
       type: "TRUVERN_RELEASED",
@@ -697,7 +862,7 @@ const nextResponses = {
         responseId: response?.id || null,
         source: "confirm_release",
       },
-    });
+    }, tx);
 return serviceResult(200, {
       ok: true,
       responseId: response.id,
@@ -706,10 +871,31 @@ return serviceResult(200, {
       creditConsumption,
       reassessmentSchedule,
     });
-  } catch (error: any) {
+    }, {
+      isolationLevel: "ReadCommitted",
+      maxWait: 10000,
+      timeout: 60000,
+    });
+
+    if (result.status === 200 && checkpointRequired) {
+      try {
+        await maybePersistTransparencyCheckpoint();
+      } catch {
+        // Release has already committed.
+        // Checkpoint maintenance must not convert
+        // a committed release into a failed release.
+        console.error("RELEASE_CHECKPOINT_MAINTENANCE_FAILED");
+      }
+    }
+
+    return result;
+  } catch (error) {
+    if (error instanceof GovernanceAuthError) {
+      return serviceResult(error.status, { ok: false, error: error.message });
+    }
     return serviceResult(500, {
       ok: false,
-      error: safeStr(error?.message) || "Failed to confirm release.",
+      error: "Failed to confirm release.",
     });
   }
 }

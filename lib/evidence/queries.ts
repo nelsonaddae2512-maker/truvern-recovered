@@ -1,4 +1,8 @@
+import type { Prisma } from "@prisma/client";
 import prisma from "@/lib/prisma";
+
+type EvidenceQueryClient =
+  Prisma.TransactionClient | typeof prisma;
 
 export type ReviewEvidenceItem = {
   id: number;
@@ -81,8 +85,11 @@ export async function getVendorEvidence(vendorId: number) {
   return Array.isArray(rows) ? rows.map(mapEvidence) : [];
 }
 
-export async function getEvidenceForReview(reviewAssignmentId: number) {
-  const rows = await prisma.$queryRaw`
+export async function getEvidenceForReview(
+  reviewAssignmentId: number,
+  client: EvidenceQueryClient = prisma,
+) {
+  const rows = await client.$queryRaw`
     select
       e.id,
       e.title,
@@ -112,8 +119,11 @@ export async function getEvidenceForReview(reviewAssignmentId: number) {
   return Array.isArray(rows) ? rows.map(mapEvidence) : [];
 }
 
-export async function getReviewEvidence(reviewAssignmentId: number) {
-  return getEvidenceForReview(reviewAssignmentId);
+export async function getReviewEvidence(
+  reviewAssignmentId: number,
+  client: EvidenceQueryClient = prisma,
+) {
+  return getEvidenceForReview(reviewAssignmentId, client);
 }
 
 export async function getEvidenceManifestForReview(reviewAssignmentId: number) {

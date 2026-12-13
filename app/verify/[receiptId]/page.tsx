@@ -24,13 +24,13 @@ function safeStr(v: unknown) {
 async function getVerification(assignmentId: string | number) {
   try {
     const baseUrl =
-      process.env.NEXT_PUBLIC_APP_URL ||
-      "http://localhost:3000";
+      (process.env.VERCEL_ENV === "preview" ? (() => { const origin = process.env.NEXT_PUBLIC_APP_URL; if (origin !== "https://truvern-preview-validation.vercel.app") { throw new Error("TRUVERN_PREVIEW_ORIGIN_REJECTED"); } return origin; })() : (process.env.NEXT_PUBLIC_APP_URL ||
+      "http://localhost:3000"));
 
     const response = await fetch(
       `${baseUrl}/api/governance/verify/${assignmentId}`,
       {
-        cache: "no-store",
+        cache: "no-store", ...(process.env.VERCEL_ENV === "preview" ? { redirect: "error" as const } : {}),
       },
     );
 
@@ -43,12 +43,12 @@ async function getVerification(assignmentId: string | number) {
 async function getInclusionProof(receiptId: string) {
   try {
     const baseUrl =
-      process.env.NEXT_PUBLIC_APP_URL ||
-      "http://localhost:3000";
+      (process.env.VERCEL_ENV === "preview" ? (() => { const origin = process.env.NEXT_PUBLIC_APP_URL; if (origin !== "https://truvern-preview-validation.vercel.app") { throw new Error("TRUVERN_PREVIEW_ORIGIN_REJECTED"); } return origin; })() : (process.env.NEXT_PUBLIC_APP_URL ||
+      "http://localhost:3000"));
 
     const response = await fetch(
       `${baseUrl}/api/governance/proofs/${encodeURIComponent(receiptId)}`,
-      { cache: "no-store" },
+      { cache: "no-store", ...(process.env.VERCEL_ENV === "preview" ? { redirect: "error" as const } : {}) },
     );
 
     return await response.json();

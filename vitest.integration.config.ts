@@ -3,6 +3,14 @@ import tsconfigPaths from "vite-tsconfig-paths";
 
 export default defineConfig({
   plugins: [tsconfigPaths()],
+  resolve: {
+    alias: [
+      {
+        find: /^server-only$/,
+        replacement: "C:/code/TB-d1fbab15/node_modules/.pnpm/server-only@0.0.1/node_modules/server-only/empty.js",
+      },
+    ],
+  },
   test: {
     name: "truvern-integration",
     environment: "node",

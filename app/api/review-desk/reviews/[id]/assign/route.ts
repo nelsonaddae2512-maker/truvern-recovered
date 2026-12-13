@@ -1,3 +1,5 @@
+
+import { persistApiReviewAssignmentFindUnique as __dr9b_persistApiReviewAssignmentFindUnique } from "@/lib/repositories/api-persistence-extension-repository";
 import {
   auth,
   currentUser,
@@ -27,20 +29,28 @@ type RouteContext = {
 function parseId(
   value: unknown,
 ): number | null {
-  const match =
-    String(value ?? "").match(/\d+/);
-
-  if (!match) {
+  if (
+    typeof value !== "number" &&
+    typeof value !== "string"
+  ) {
     return null;
   }
 
-  const parsed = Number(match[0]);
+  if (
+    typeof value === "string" &&
+    !/^[0-9]+$/.test(value)
+  ) {
+    return null;
+  }
 
-  return (
-    Number.isFinite(parsed) &&
-    parsed > 0
-  )
-    ? Math.floor(parsed)
+  const n = typeof value === "number"
+    ? value
+    : Number(value);
+
+  return Number.isSafeInteger(n) &&
+    n > 0 &&
+    n <= 2147483647
+    ? n
     : null;
 }
 
@@ -71,6 +81,22 @@ function parseAction(
 
 function truvernOpsUserIds():
   string[] {
+  if (process.env.VERCEL_ENV === "preview") {
+    const configured = String(process.env.TRUVERN_OPS_USERS ?? "")
+      .split(",")
+      .map((value) => value.trim())
+      .filter(Boolean);
+
+    if (
+      configured.length === 1 &&
+      configured[0] === "user_3N2nVsIL1jzeq5ofoch7KScPQrd"
+    ) {
+      return ["user_3N2nVsIL1jzeq5ofoch7KScPQrd"];
+    }
+
+    return [];
+  }
+
   return String(
     process.env.TRUVERN_OPS_USERS ||
       "",
@@ -145,7 +171,7 @@ export async function POST(
     await getGovernanceActor();
 
   const assignmentScope =
-    await prisma.reviewAssignment.findUnique({
+    await __dr9b_persistApiReviewAssignmentFindUnique({
       where: {
         id: assignmentId,
       },
@@ -153,7 +179,7 @@ export async function POST(
         organizationId: true,
         assignmentType: true,
       },
-    });
+    }, prisma);
 
   if (!assignmentScope) {
     return json(404, {
@@ -246,6 +272,13 @@ export async function POST(
     await mutateReviewAssignment({
       assignmentId,
       action,
+      authorizedOrganizationId: assignmentScope.organizationId,
+      expectedReservationEventKey:
+        body?.expectedReservationEventKey === undefined
+          ? undefined
+          : typeof body.expectedReservationEventKey === "string"
+            ? body.expectedReservationEventKey
+            : "",
       actorUserId: userId,
       actorName,
       reviewerUserId,

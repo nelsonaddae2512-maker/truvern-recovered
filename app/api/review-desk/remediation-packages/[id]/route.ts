@@ -1,3 +1,7 @@
+
+import { persistApiRemediationPackageFindUnique as __dr9b_persistApiRemediationPackageFindUnique } from "@/lib/repositories/api-persistence-extension-repository";
+import { updateRemediationPackage as __dr9b_updateRemediationPackage } from "@/lib/repositories/remediation-package-repository";
+import { updateEvidenceRequest as __dr9b_updateEvidenceRequest } from "@/lib/repositories/evidence-request-repository";
 import type { Prisma } from "@prisma/client";
 import { NextResponse } from "next/server";
 import { governanceAuthErrorResponse } from "@/lib/auth/governance-auth-errors";
@@ -71,7 +75,7 @@ function canAccessPackage(
 }
 
 async function loadPackage(packageId: number) {
-  return prisma.remediationPackage.findUnique({
+  return __dr9b_persistApiRemediationPackageFindUnique({
     where: {
       id: packageId,
     },
@@ -90,7 +94,7 @@ async function loadPackage(packageId: number) {
       createdAt: true,
       updatedAt: true,
     },
-  });
+  }, prisma);
 }
 
 export async function GET(
@@ -494,7 +498,7 @@ export async function PATCH(
       await prisma.$transaction(
         async (tx) => {
           const packageRow =
-            await tx.remediationPackage.update({
+            await __dr9b_updateRemediationPackage({
               where: {
                 id: pkg.id,
               },
@@ -519,10 +523,10 @@ export async function PATCH(
                 createdAt: true,
                 updatedAt: true,
               },
-            });
+            }, tx);
 
           if (pkg.evidenceRequestId) {
-            await tx.evidenceRequest.update({
+            await __dr9b_updateEvidenceRequest({
               where: {
                 id: pkg.evidenceRequestId,
               },
@@ -535,7 +539,7 @@ export async function PATCH(
                   "Truvern requires remediation evidence before this review can be completed.",
                 dueAt: nextDueAt,
               },
-            });
+            }, tx);
           }
 
           return packageRow;

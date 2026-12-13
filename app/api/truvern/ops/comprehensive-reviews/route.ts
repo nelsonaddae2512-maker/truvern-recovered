@@ -1,3 +1,6 @@
+
+import { findVendor as __dr9b_findVendor } from "@/lib/repositories/vendor-repository";
+import { findTruvernFramework as __dr9b_findTruvernFramework } from "@/lib/repositories/truvern-framework-repository";
 import { NextResponse } from "next/server";
 import { requireOpsAccess } from "@/lib/auth/truvern-governance";
 import prisma from "@/lib/prisma";
@@ -18,20 +21,7 @@ const EXPECTED_CANONICAL_QUESTION_COUNT =
 
 
 function comprehensiveReviewCreditCost(): number {
-  const configured =
-    Number(
-      process.env.TRUVERN_REVIEW_CREDIT_COST ??
-        1,
-    );
-
-  if (
-    !Number.isFinite(configured) ||
-    configured <= 0
-  ) {
-    return 1;
-  }
-
-  return Math.floor(configured);
+  return 1;
 }
 
 class ComprehensiveReviewCreditError extends Error {
@@ -104,7 +94,7 @@ export async function POST(
     }
 
     const vendor =
-      await prisma.vendor.findUnique({
+      await __dr9b_findVendor({
         where: {
           id: vendorId,
         },
@@ -113,7 +103,7 @@ export async function POST(
           name: true,
           organizationId: true,
         },
-      });
+      }, prisma);
 
     if (!vendor) {
       return NextResponse.json(
@@ -128,7 +118,7 @@ export async function POST(
     }
 
     const framework =
-      await prisma.truvernFramework.findUnique({
+      await __dr9b_findTruvernFramework({
         where: {
           slug:
             CANONICAL_FRAMEWORK_SLUG,
@@ -160,7 +150,7 @@ export async function POST(
             ],
           },
         },
-      });
+      }, prisma);
 
     if (!framework) {
       return NextResponse.json(
@@ -204,6 +194,21 @@ export async function POST(
     const result =
       await prisma.$transaction(
         async (tx) => {
+          if (
+            !Number.isSafeInteger(vendor.organizationId) ||
+            vendor.organizationId <= 0 ||
+            vendor.organizationId > 2147483647
+          ) {
+            throw new Error("Invalid comprehensive review organization.");
+          }
+
+          await tx.$executeRaw`
+            select pg_advisory_xact_lock(
+              1414682179::bigint * 4294967296::bigint +
+              ${vendor.organizationId}::bigint
+            )
+          `;
+
           await acquireReviewAssignmentAdvisoryLock(
             tx,
             {
@@ -213,6 +218,26 @@ export async function POST(
                 vendor.id,
             },
           );
+
+          const lockedVendor = await tx.vendor.findUnique({
+            where: { id: vendor.id },
+            select: {
+              id: true,
+              organizationId: true,
+              name: true,
+            },
+          });
+
+          if (
+            !lockedVendor ||
+            lockedVendor.id !== vendor.id ||
+            lockedVendor.organizationId !== vendor.organizationId ||
+            lockedVendor.name !== vendor.name
+          ) {
+            throw new Error(
+              "Comprehensive review vendor context changed."
+            );
+          }
 
           const existing =
             await tx.$queryRaw<
@@ -360,8 +385,6 @@ export async function POST(
                   creditCost,
                 source:
                   "truvern_ops_comprehensive_review",
-                eventKey:
-                  `review:${assignment.id}:reservation`,
                 note:
                   `Reserved ${creditCost} Truvern credit${
                     creditCost === 1 ? "" : "s"
@@ -490,6 +513,7 @@ export async function POST(
             },
           };
         },
+        { isolationLevel: "ReadCommitted" },
       );
 
     return NextResponse.json({

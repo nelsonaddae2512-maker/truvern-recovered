@@ -1,15 +1,29 @@
+import "server-only";
+
 import {
   insertCreditConsumptionLedgerEntry,
-  readExistingCreditConsumption,
-  readReservedCreditBalance,
 } from "@/lib/repositories/release-credit-repository";
+
+import {
+  readScopedReviewCreditEvent,
+  type ReviewCreditTransaction,
+} from "@/lib/repositories/review-credit-ledger-repository";
+
+import {
+  resolveLockedReviewCreditState,
+} from "@/lib/services/review-credit-ledger-service";
 
 export type ConsumeReservedReviewCreditsInput = {
   assignmentId: number;
   responseId: number;
   organizationId: number;
-  vendorId?: number | null;
+  reviewRequestId: number | null;
+  vendorId: number;
   vendorName?: string | null;
+  actorUserId: string;
+  operation:
+    | "CONFIRM_RELEASE"
+    | "VERIFY_CONFIRMED";
 };
 
 export type CreditConsumptionResult = {
@@ -20,62 +34,145 @@ export type CreditConsumptionResult = {
 };
 
 export async function consumeReservedReviewCredits(
+  tx: ReviewCreditTransaction,
   input: ConsumeReservedReviewCreditsInput,
 ): Promise<CreditConsumptionResult> {
-  const eventKey = `review:${input.assignmentId}:consumption`;
+  if (
+    !Number.isSafeInteger(input.responseId) ||
+    input.responseId <= 0 ||
+    input.responseId > 2147483647 ||
+    typeof input.actorUserId !== "string" ||
+    !input.actorUserId.trim()
+  ) {
+    throw new Error(
+      "INVALID_RELEASE_CONSUMPTION_CONTEXT",
+    );
+  }
 
-  const alreadyConsumedRows: Array<{ count: number }> =
-    await readExistingCreditConsumption(eventKey);
+  if (
+    input.operation !== "CONFIRM_RELEASE" &&
+    input.operation !== "VERIFY_CONFIRMED"
+  ) {
+    throw new Error(
+      "INVALID_RELEASE_CONSUMPTION_OPERATION",
+    );
+  }
 
-  if (Number(alreadyConsumedRows?.[0]?.count ?? 0) > 0) {
+  const scope = {
+    organizationId: input.organizationId,
+    assignmentId: input.assignmentId,
+    reviewRequestId: input.reviewRequestId,
+    vendorId: input.vendorId,
+  };
+
+  const { resolution } =
+    await resolveLockedReviewCreditState(
+      tx,
+      scope,
+    );
+
+  const eventKey = resolution.keys.consumption;
+
+  if (resolution.state === "CONSUMED") {
+    const existing =
+      await readScopedReviewCreditEvent(tx, {
+        ...scope,
+        eventKey,
+        entryType: "CONSUMPTION",
+      });
+
+    if (!existing.found) {
+      throw new Error(
+        "REVIEW_CONSUMPTION_HISTORY_CONFLICT",
+      );
+    }
+
     return {
       consumed: false,
       alreadyConsumed: true,
+      reservedCredits: 0,
       eventKey,
     };
   }
 
-  const reservationRows: Array<{ reservedCredits: number }> =
-    await readReservedCreditBalance(
-      input.organizationId,
-      input.assignmentId,
+  if (input.operation === "VERIFY_CONFIRMED") {
+    throw new Error(
+      "CONFIRMED_REVIEW_CONSUMPTION_UNVERIFIED",
+    );
+  }
+
+  if (resolution.state !== "RESERVED") {
+    throw new Error(
+      "REVIEW_RELEASE_RESERVATION_REQUIRED",
+    );
+  }
+
+  const reservation =
+    await readScopedReviewCreditEvent(tx, {
+      ...scope,
+      eventKey: resolution.keys.reservation,
+      entryType: "RESERVATION",
+    });
+
+  if (!reservation.found) {
+    throw new Error(
+      "REVIEW_RELEASE_RESERVATION_CONFLICT",
+    );
+  }
+
+  const existingConsumption =
+    await readScopedReviewCreditEvent(tx, {
+      ...scope,
+      eventKey,
+      entryType: "CONSUMPTION",
+    });
+
+  if (existingConsumption.found) {
+    throw new Error(
+      "REVIEW_CONSUMPTION_STATE_CONFLICT",
+    );
+  }
+
+  await insertCreditConsumptionLedgerEntry(tx, {
+    ...scope,
+    eventKey,
+    responseId: input.responseId,
+    actorUserId: input.actorUserId,
+    vendorName: input.vendorName ?? null,
+  });
+
+  const persisted =
+    await readScopedReviewCreditEvent(tx, {
+      ...scope,
+      eventKey,
+      entryType: "CONSUMPTION",
+    });
+
+  if (!persisted.found) {
+    throw new Error(
+      "REVIEW_CONSUMPTION_PERSISTENCE_UNVERIFIED",
+    );
+  }
+
+  const after =
+    await resolveLockedReviewCreditState(
+      tx,
+      scope,
     );
 
-  const reservedCredits = Number(
-    reservationRows?.[0]?.reservedCredits ?? 0,
-  );
-
-  if (reservedCredits <= 0) {
-    return {
-      consumed: false,
-      alreadyConsumed: false,
-      reservedCredits,
-      eventKey,
-    };
+  if (
+    after.resolution.state !== "CONSUMED" ||
+    after.resolution.keys.consumption !== eventKey
+  ) {
+    throw new Error(
+      "REVIEW_CONSUMPTION_FINAL_STATE_CONFLICT",
+    );
   }
-
-  await insertCreditConsumptionLedgerEntry({
-    organizationId: input.organizationId,
-    assignmentId: input.assignmentId,
-    eventKey,
-    reservedCredits,
-    note: `Consumed ${reservedCredits} reserved Truvern credit${
-      reservedCredits === 1 ? "" : "s"
-    } after release confirmation.`,
-    metadataJson: JSON.stringify({
-      source: "review_release_confirmation",
-      assignmentId: input.assignmentId,
-      responseId: input.responseId,
-      vendorId: input.vendorId ?? null,
-      vendorName: input.vendorName ?? null,
-      consumedCredits: reservedCredits,
-    }),
-  });
 
   return {
     consumed: true,
     alreadyConsumed: false,
-    reservedCredits,
+    reservedCredits: 1,
     eventKey,
   };
 }

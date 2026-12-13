@@ -41,6 +41,9 @@ export type EvidenceUploadTarget = {
 };
 
 export function assertEvidenceStorageConfigured() {
+  if (process.env.VERCEL_ENV === "preview") {
+    throw new Error("TRUVERN_PREVIEW_STORAGE_DISABLED");
+  }
   if (!bucket) {
     throw new Error("S3 bucket is not configured. Set AWS_S3_BUCKET or S3_BUCKET.");
   }
@@ -52,6 +55,9 @@ export function getEvidenceBucket() {
 }
 
 export function getEvidenceS3Client() {
+  if (process.env.VERCEL_ENV === "preview") {
+    throw new Error("TRUVERN_PREVIEW_STORAGE_DISABLED");
+  }
   return new S3Client({ region });
 }
 
